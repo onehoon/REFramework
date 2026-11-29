@@ -1554,6 +1554,7 @@ if(REF_BUILD_FRAMEWORK AND CMAKE_SIZEOF_VOID_P EQUAL 8) # build-framework
 		"src/cimgui/cimgui.cpp"
 		"src/cimgui/cimgui.h"
 		"src/cimgui/cimgui_ref.cpp"
+		"src/compatibility/d3d12/D3D12FactoryTransition.hpp"
 		"src/compatibility/xefg/XeFGBinding.cpp"
 		"src/compatibility/xefg/XeFGBinding.hpp"
 		"src/compatibility/xefg/XeFGCandidateHandoff.cpp"
