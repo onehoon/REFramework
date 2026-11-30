@@ -356,6 +356,7 @@ bool D3D12Hook::detach_xefg_binding_for_runtime_transition(
         g_framework->on_reset();
     }
     clear_xefg_resize_transition_hold("runtime_transition");
+    clear_renderer_resume_gate();
     m_present_hook.reset();
     m_swapchain_hook.reset();
     if (XeFGCompatibility::is_debug_log_enabled()) {
@@ -393,6 +394,7 @@ void D3D12Hook::note_xefg_destroy_result(size_t runtime_slot, void* context, int
             reinterpret_cast<uintptr_t>(context));
     }
     m_xefg_session.commit_destroy_reconciliation(reconciliation);
+    clear_renderer_resume_gate();
     m_swapchain_source = SwapchainSource::Native;
     m_hooked = false;
     m_is_phase_1 = true;
@@ -552,6 +554,7 @@ bool D3D12Hook::apply_xefg_binding_request(
             spdlog::info("[XeFG][Bind] stage = old_renderer_reset, reason = non_xefg_to_xefg");
             g_framework->on_reset();
         }
+        clear_renderer_resume_gate();
         m_present_hook.reset();
         if (!reuse_existing_native_instance_hook) {
             m_swapchain_hook.reset();
@@ -570,6 +573,7 @@ bool D3D12Hook::apply_xefg_binding_request(
                 reinterpret_cast<uintptr_t>(swapchain), reinterpret_cast<uintptr_t>(command_queue), commit.generation);
             m_swapchain_hook = std::move(prepared.hook);
             compatibility::d3d12::diagnostics::note_instance_attached(swapchain);
+            log_renderer_resume_gate_arm(swapchain);
         } else {
             spdlog::info(
                 "[XeFG][Bind] physical hook decision = native_instance_hook_promoted, swapchain = 0x{:x}",
@@ -612,6 +616,7 @@ bool D3D12Hook::apply_xefg_binding_request(
         if (!commit.committed) {
             return false;
         }
+        clear_renderer_resume_gate();
         sync_xefg_binding_aliases();
         if (commit.clear_resize_hold) {
             clear_xefg_resize_transition_hold(commit.resize_hold_reason);
@@ -633,6 +638,7 @@ bool D3D12Hook::apply_xefg_binding_request(
         plan.reason, plan.previous.generation);
     g_framework->on_reset();
 
+    clear_renderer_resume_gate();
     m_present_hook.reset();
     m_swapchain_hook.reset();
     log_xefg_rebind("old_hook_removed", plan.reason, plan.previous.generation,
@@ -650,6 +656,7 @@ bool D3D12Hook::apply_xefg_binding_request(
         reinterpret_cast<uintptr_t>(swapchain), reinterpret_cast<uintptr_t>(command_queue), commit.generation);
     m_swapchain_hook = std::move(prepared.hook);
     compatibility::d3d12::diagnostics::note_instance_attached(swapchain);
+    log_renderer_resume_gate_arm(swapchain);
     m_swapchain_source = SwapchainSource::XeFGInternal;
     m_is_phase_1 = false;
     m_hooked = true;
@@ -687,6 +694,9 @@ bool D3D12Hook::bind_external_swapchain(IDXGISwapChain3* swapchain, ID3D12Comman
     if (m_xefg_session.binding().active() && g_framework != nullptr) {
         g_framework->on_reset();
     }
+    if (m_swapchain_hook != nullptr) {
+        clear_renderer_resume_gate();
+    }
     m_present_hook.reset();
     m_swapchain_hook.reset();
     m_xefg_session.binding().clear();
@@ -709,6 +719,7 @@ bool D3D12Hook::bind_external_swapchain(IDXGISwapChain3* swapchain, ID3D12Comman
 
     m_hooked = true;
     compatibility::d3d12::diagnostics::note_instance_attached(swapchain);
+    log_renderer_resume_gate_arm(swapchain);
     clear_xefg_resize_transition_hold("external_bind");
 
     if (XeFGCompatibility::is_debug_log_enabled()) spdlog::info("[D3D12][ExternalBind] source = {}, swapchain = 0x{:x}, queue = 0x{:x}, device = 0x{:x}, Present[8].original = 0x{:x}, Present1[22].original = 0x{:x}, ResizeBuffers1[39].original = 0x{:x}",
@@ -833,11 +844,19 @@ HRESULT WINAPI D3D12Hook::create_swapchain(IDXGIFactory4* factory, IUnknown* dev
     const bool has_existing_ref_hook = current_hook != nullptr && g_framework->get_d3d12_hook() != nullptr;
     const bool active_xefg = current_hook != nullptr
         && current_hook->get_xefg_lifecycle_snapshot().active;
+    // Cover native/non-XeFG factory recreation generically; do not infer the downstream provider.
+    const bool renderer_resume_gate_candidate = current_hook != nullptr
+        && has_existing_ref_hook
+        && !active_xefg
+        && current_hook->get_swapchain_source() != SwapchainSource::XeFGInternal;
     const auto transition = compatibility::d3d12::begin_factory_transition(
         g_d3d12_factory_transition, has_existing_ref_hook, active_xefg);
     const bool split_factory_transition = transition.split;
     if (split_factory_transition) {
         compatibility::d3d12::diagnostics::note_factory_transition(transition.sequence);
+        if (renderer_resume_gate_candidate) {
+            compatibility::d3d12::mark_renderer_resume_gate_candidate(g_d3d12_factory_transition, transition.sequence);
+        }
         spdlog::info("[D3D12][FactoryTransition] sequence = {}, stage = begin, split_reason = {}, existing_ref_hook = {}, active_xefg = {}, in_flight = {}, thread_id = {}",
             transition.sequence,
             compatibility::d3d12::factory_transition_split_reason_name(transition.reason),
@@ -877,6 +896,10 @@ HRESULT WINAPI D3D12Hook::create_swapchain(IDXGIFactory4* factory, IUnknown* dev
             static_cast<uint32_t>(result),
             g_d3d12_factory_transition.in_flight,
             GetCurrentThreadId());
+        compatibility::d3d12::note_renderer_resume_factory_result(
+            g_d3d12_factory_transition,
+            SUCCEEDED(result) && swap_chain != nullptr && *swap_chain != nullptr,
+            static_cast<int32_t>(result));
     }
 
     if (XeFGCompatibility::is_debug_log_enabled() && SUCCEEDED(result) && swap_chain != nullptr && *swap_chain != nullptr) {
@@ -940,6 +963,36 @@ HRESULT WINAPI D3D12Hook::create_swapchain(IDXGIFactory4* factory, IUnknown* dev
                     compatibility::d3d12::factory_transition_split_reason_name(transition.reason),
                     hook_result,
                     GetCurrentThreadId());
+                if (hook_result && completion.renderer_resume_gate_eligible && g_d3d12_hook != nullptr) {
+                    auto* const rehooked = g_d3d12_hook;
+                    if (rehooked->get_swapchain_source() != SwapchainSource::XeFGInternal
+                        && !rehooked->get_xefg_lifecycle_snapshot().active) {
+                        rehooked->arm_renderer_resume_gate(
+                            completion.renderer_resume_factory_sequence,
+                            completion.renderer_resume_factory_result);
+                        const auto context = compatibility::d3d12::diagnostics::current_context();
+                        compatibility::d3d12::diagnostics::log_event("factory_transition", "renderer_resume_gate", "armed_for_hook",
+                            "origin_factory_sequence={} hook_generation={} hook_instance=0x{:x} actual_swapchain=awaiting_instance thread_id={} factory_hresult=0x{:08x} rehook_result=success",
+                            completion.renderer_resume_factory_sequence,
+                            context.hook_generation,
+                            reinterpret_cast<uintptr_t>(rehooked),
+                            GetCurrentThreadId(),
+                            static_cast<uint32_t>(completion.renderer_resume_factory_result));
+                    } else {
+                        compatibility::d3d12::diagnostics::log_event("factory_transition", "renderer_resume_gate", "not_armed",
+                            "origin_factory_sequence={} reason=native_xefg_binding thread_id={} factory_hresult=0x{:08x} rehook_result=success",
+                            completion.renderer_resume_factory_sequence,
+                            GetCurrentThreadId(),
+                            static_cast<uint32_t>(completion.renderer_resume_factory_result));
+                    }
+                } else if (completion.renderer_resume_gate_eligible) {
+                    compatibility::d3d12::diagnostics::log_event("factory_transition", "renderer_resume_gate", "not_armed",
+                        "origin_factory_sequence={} reason=rehook_failed_or_no_d3d12_hook thread_id={} factory_hresult=0x{:08x} rehook_result={}",
+                        completion.renderer_resume_factory_sequence,
+                        GetCurrentThreadId(),
+                        static_cast<uint32_t>(completion.renderer_resume_factory_result),
+                        hook_result);
+                }
             } else {
                 const auto skip_reason = g_d3d12_hook != nullptr
                     ? "current_hook_already_present"
@@ -1399,6 +1452,7 @@ void D3D12Hook::hook_impl() {
 
     hook_streamline();
 
+    clear_renderer_resume_gate();
     m_present_hook.reset();
     m_swapchain_hook.reset();
 
@@ -1422,6 +1476,43 @@ void D3D12Hook::hook_impl() {
     m_hooked = true;
 }
 
+void D3D12Hook::arm_renderer_resume_gate(uint64_t factory_sequence, int32_t factory_result) noexcept {
+    m_defer_renderer_resume_after_factory = true;
+    m_renderer_resume_gate_arm_log_pending = true;
+    m_renderer_resume_trace_pending = false;
+    m_renderer_resume_factory_sequence = factory_sequence;
+    m_renderer_resume_factory_result = factory_result;
+}
+
+void D3D12Hook::clear_renderer_resume_gate() noexcept {
+    m_defer_renderer_resume_after_factory = false;
+    m_renderer_resume_gate_arm_log_pending = false;
+    m_renderer_resume_trace_pending = false;
+    m_renderer_resume_factory_sequence = 0;
+    m_renderer_resume_factory_result = 0;
+}
+
+void D3D12Hook::log_renderer_resume_gate_arm(IDXGISwapChain3* swapchain) {
+    if (g_framework == nullptr) {
+        return;
+    }
+
+    std::scoped_lock lifecycle_lock{g_framework->get_hook_monitor_mutex()};
+    if (!m_defer_renderer_resume_after_factory || !m_renderer_resume_gate_arm_log_pending || swapchain == nullptr) {
+        return;
+    }
+
+    const auto context = compatibility::d3d12::diagnostics::current_context();
+    compatibility::d3d12::diagnostics::log_event("factory_transition", "renderer_resume_gate", "armed",
+        "origin_factory_sequence={} hook_generation={} actual_swapchain=0x{:x} thread_id={} factory_hresult=0x{:08x} rehook_result=success",
+        m_renderer_resume_factory_sequence,
+        context.hook_generation,
+        reinterpret_cast<uintptr_t>(swapchain),
+        GetCurrentThreadId(),
+        static_cast<uint32_t>(m_renderer_resume_factory_result));
+    m_renderer_resume_gate_arm_log_pending = false;
+}
+
 bool D3D12Hook::unhook() {
     while (g_framework == nullptr) {
         std::this_thread::yield();
@@ -1435,6 +1526,7 @@ bool D3D12Hook::unhook() {
         g_d3d12_hook = nullptr;
     }
 
+    clear_renderer_resume_gate();
     clear_xefg_resize_transition_hold("unhook");
     m_xefg_session.detached_state() = {};
     m_xefg_session.clear_monitor_state();
@@ -1531,7 +1623,7 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
         const auto present_fn = d3d12->m_swapchain_hook->get_method<PresentFn>(8);
         const auto result = present_common(swap_chain, "Present", reinterpret_cast<void*>(present_fn), [swap_chain, sync_interval, flags, r9, present_fn]() {
             return present_fn(swap_chain, sync_interval, flags, r9);
-        }, false);
+        }, false, (flags & DXGI_PRESENT_TEST) != 0);
         return return_with_trace(result, "present_common");
     }
 
@@ -1624,6 +1716,7 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
         d3d12->m_swapchain_hook->hook_method(13, (uintptr_t)&D3D12Hook::resize_buffers);
         d3d12->m_swapchain_hook->hook_method(14, (uintptr_t)&D3D12Hook::resize_target);
         compatibility::d3d12::diagnostics::note_instance_attached(swap_chain);
+        d3d12->log_renderer_resume_gate_arm(swap_chain);
 
         void* instance_vtable = nullptr;
         if (const auto snapshot = snapshot_swapchain(swap_chain)) {
@@ -1725,23 +1818,52 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
         return return_with_trace(S_OK, "recursion_guard");
     }
 
-    if (d3d12->m_on_present) {
+    bool defer_renderer_resume{};
+    bool trace_renderer_resume{};
+    uint64_t renderer_resume_factory_sequence{};
+    {
+        std::scoped_lock lifecycle_lock{g_framework->get_hook_monitor_mutex()};
+        defer_renderer_resume = d3d12->m_defer_renderer_resume_after_factory
+            && d3d12->m_swapchain_source != SwapchainSource::XeFGInternal
+            && d3d12->m_swapchain_hook != nullptr
+            && swap_chain == d3d12->m_swapchain_hook->get_instance();
+        trace_renderer_resume = d3d12->m_renderer_resume_trace_pending && !defer_renderer_resume;
+        renderer_resume_factory_sequence = d3d12->m_renderer_resume_factory_sequence;
+    }
+    if (defer_renderer_resume) {
+        compatibility::d3d12::diagnostics::log_bounded_event("renderer_resume_gate", "deferred_present", "pre",
+            "origin_factory_sequence={} hook_generation={} actual_swapchain=0x{:x} thread_id={} original_called_expected={} test_present={} HRESULT=pending",
+            renderer_resume_factory_sequence,
+            compatibility::d3d12::diagnostics::current_context().hook_generation,
+            reinterpret_cast<uintptr_t>(swap_chain), GetCurrentThreadId(),
+            !d3d12->m_ignore_next_present, (flags & DXGI_PRESENT_TEST) != 0);
+        compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_present", "skipped",
+            "reason=post_factory_renderer_resume_gate");
+    } else if (trace_renderer_resume) {
+        compatibility::d3d12::diagnostics::log_event("renderer_resume_gate", "next_renderer_resume", "begin",
+            "origin_factory_sequence={} hook_generation={} actual_swapchain=0x{:x} thread_id={} HRESULT=pending",
+            renderer_resume_factory_sequence, compatibility::d3d12::diagnostics::current_context().hook_generation,
+            reinterpret_cast<uintptr_t>(swap_chain), GetCurrentThreadId());
+    }
+
+    if (!defer_renderer_resume && d3d12->m_on_present) {
         compatibility::d3d12::diagnostics::Boundary callback_boundary{"present", "m_on_present"};
         callback_boundary.set_outcome("callback_in_progress");
         d3d12->m_on_present(*d3d12);
         callback_boundary.set_outcome("callback_returned");
-    } else {
+    } else if (!defer_renderer_resume) {
         compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_present", "skipped", "reason=no_callback");
     }
 
     ++g_present_depth;
 
     auto result = S_OK;
-    
+    bool original_was_called = false;
     if (!d3d12->m_ignore_next_present) {
         compatibility::d3d12::diagnostics::Boundary original_boundary{"present", "original_present", false,
             "target=0x{:x}", reinterpret_cast<uintptr_t>(present_fn)};
         original_boundary.set_outcome("call_in_progress");
+        original_was_called = true;
         result = present_fn(swap_chain, sync_interval, flags, r9);
         original_boundary.set_outcome("HRESULT=0x{:08x}", static_cast<uint32_t>(result));
 
@@ -1755,7 +1877,37 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
 
     --g_present_depth;
 
-    if (d3d12->m_on_post_present) {
+    if (defer_renderer_resume) {
+        compatibility::d3d12::diagnostics::log_bounded_event("renderer_resume_gate", "deferred_present", "original_return",
+            "origin_factory_sequence={} hook_generation={} actual_swapchain=0x{:x} thread_id={} original_called={} test_present={} HRESULT=0x{:08x}",
+            renderer_resume_factory_sequence,
+            compatibility::d3d12::diagnostics::current_context().hook_generation,
+            reinterpret_cast<uintptr_t>(swap_chain), GetCurrentThreadId(), original_was_called,
+            (flags & DXGI_PRESENT_TEST) != 0, static_cast<uint32_t>(result));
+        if (original_was_called && (flags & DXGI_PRESENT_TEST) == 0 && result == S_OK) {
+            bool gate_released{};
+            {
+                std::scoped_lock lifecycle_lock{g_framework->get_hook_monitor_mutex()};
+                if (d3d12->m_defer_renderer_resume_after_factory
+                    && d3d12->m_renderer_resume_factory_sequence == renderer_resume_factory_sequence) {
+                    d3d12->m_defer_renderer_resume_after_factory = false;
+                    d3d12->m_renderer_resume_gate_arm_log_pending = false;
+                    d3d12->m_renderer_resume_trace_pending = true;
+                    gate_released = true;
+                }
+            }
+            if (gate_released) {
+                compatibility::d3d12::diagnostics::log_event("renderer_resume_gate", "gate", "released",
+                    "origin_factory_sequence={} hook_generation={} actual_swapchain=0x{:x} thread_id={} original_called=true test_present=false HRESULT=0x{:08x}",
+                    renderer_resume_factory_sequence,
+                    compatibility::d3d12::diagnostics::current_context().hook_generation,
+                    reinterpret_cast<uintptr_t>(swap_chain), GetCurrentThreadId(), static_cast<uint32_t>(result));
+            }
+        }
+        g_framework->note_present_activity();
+        compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_post_present", "skipped",
+            "reason=post_factory_renderer_resume_gate");
+    } else if (d3d12->m_on_post_present) {
         compatibility::d3d12::diagnostics::Boundary post_boundary{"present", "m_on_post_present"};
         post_boundary.set_outcome("callback_in_progress");
         d3d12->m_on_post_present(*d3d12);
@@ -1766,12 +1918,28 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
 
     d3d12->m_inside_present = false;
 
+    if (trace_renderer_resume) {
+        compatibility::d3d12::diagnostics::log_event("renderer_resume_gate", "next_renderer_resume", "return",
+            "origin_factory_sequence={} hook_generation={} actual_swapchain=0x{:x} thread_id={} original_called={} HRESULT=0x{:08x}",
+            renderer_resume_factory_sequence,
+            compatibility::d3d12::diagnostics::current_context().hook_generation,
+            reinterpret_cast<uintptr_t>(swap_chain), GetCurrentThreadId(), original_was_called, static_cast<uint32_t>(result));
+        std::scoped_lock lifecycle_lock{g_framework->get_hook_monitor_mutex()};
+        if (d3d12->m_renderer_resume_trace_pending
+            && d3d12->m_renderer_resume_factory_sequence == renderer_resume_factory_sequence) {
+            d3d12->m_renderer_resume_trace_pending = false;
+            d3d12->m_renderer_resume_factory_sequence = 0;
+            d3d12->m_renderer_resume_factory_result = 0;
+        }
+    }
+
     present_boundary.set_outcome("path=renderer_and_original HRESULT=0x{:08x}", static_cast<uint32_t>(result));
     
     return result;
 }
 
-HRESULT D3D12Hook::present_common(IDXGISwapChain3* swap_chain, const char* kind, void* original_present, std::function<HRESULT()> original_call, bool allow_phase_transition) {
+HRESULT D3D12Hook::present_common(IDXGISwapChain3* swap_chain, const char* kind, void* original_present,
+    std::function<HRESULT()> original_call, bool allow_phase_transition, bool is_test_present) {
     while (g_framework == nullptr) {
         std::this_thread::yield();
     }
@@ -1896,6 +2064,26 @@ HRESULT D3D12Hook::present_common(IDXGISwapChain3* swap_chain, const char* kind,
         xefg_present,
         XeFGCompatibility::is_debug_log_enabled());
     d3d12->log_xefg_post_resize_present(post_resize, swap_chain, kind, original_present);
+    const bool defer_renderer_resume = d3d12->m_defer_renderer_resume_after_factory
+        && d3d12->m_swapchain_source != SwapchainSource::XeFGInternal
+        && d3d12->m_swapchain_hook != nullptr
+        && swap_chain == d3d12->m_swapchain_hook->get_instance();
+    const bool trace_renderer_resume = d3d12->m_renderer_resume_trace_pending && !defer_renderer_resume;
+    if (defer_renderer_resume) {
+        compatibility::d3d12::diagnostics::log_bounded_event("renderer_resume_gate", "deferred_present", "pre",
+            "origin_factory_sequence={} hook_generation={} actual_swapchain=0x{:x} thread_id={} kind={} original_called_expected={} test_present={} HRESULT=pending",
+            d3d12->m_renderer_resume_factory_sequence,
+            compatibility::d3d12::diagnostics::current_context().hook_generation,
+            reinterpret_cast<uintptr_t>(swap_chain), GetCurrentThreadId(), kind,
+            !d3d12->m_ignore_next_present, is_test_present);
+        compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_present", "skipped",
+            "kind={} reason=post_factory_renderer_resume_gate", kind);
+    } else if (trace_renderer_resume) {
+        compatibility::d3d12::diagnostics::log_event("renderer_resume_gate", "next_renderer_resume", "begin",
+            "origin_factory_sequence={} hook_generation={} actual_swapchain=0x{:x} thread_id={} kind={} HRESULT=pending",
+            d3d12->m_renderer_resume_factory_sequence, compatibility::d3d12::diagnostics::current_context().hook_generation,
+            reinterpret_cast<uintptr_t>(swap_chain), GetCurrentThreadId(), kind);
+    }
 
     if (xefg_present.log_first_render_boundary) {
         if (XeFGCompatibility::is_debug_log_enabled()) spdlog::info("[XeFG][P2.1Probe] render_callback = enter, present_call = {}", present_call);
@@ -1914,7 +2102,7 @@ HRESULT D3D12Hook::present_common(IDXGISwapChain3* swap_chain, const char* kind,
         }
     }
 
-    if (!xefg_present.suppress_render_callbacks && d3d12->m_on_present) {
+    if (!defer_renderer_resume && !xefg_present.suppress_render_callbacks && d3d12->m_on_present) {
         if (post_resize.capture_renderer_snapshots && g_framework != nullptr) {
             g_framework->log_d3d12_resize_snapshot("present_pre_render_callback", xefg_present.resize_event_id);
         }
@@ -1932,6 +2120,9 @@ HRESULT D3D12Hook::present_common(IDXGISwapChain3* swap_chain, const char* kind,
             if (XeFGCompatibility::is_debug_log_enabled()) spdlog::info("[XeFG][P2.1Probe] render_callback = returned, present_call = {}", present_call);
             d3d12->m_xefg_session.mark_render_boundary_logged(xefg_present);
         }
+    } else if (defer_renderer_resume) {
+        compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_present", "skipped",
+            "kind={} reason=post_factory_renderer_resume_gate", kind);
     } else {
         compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_present", "skipped",
             "kind={} reason={}", kind, xefg_present.suppress_render_callbacks ? "xefg_policy" : "no_callback");
@@ -1939,10 +2130,12 @@ HRESULT D3D12Hook::present_common(IDXGISwapChain3* swap_chain, const char* kind,
 
     ++g_present_depth;
     HRESULT result = S_OK;
+    bool original_was_called = false;
     if (!d3d12->m_ignore_next_present) {
         compatibility::d3d12::diagnostics::Boundary original_boundary{"present", "original_present", false,
             "kind={} target=0x{:x}", kind, reinterpret_cast<uintptr_t>(original_present)};
         original_boundary.set_outcome("call_in_progress");
+        original_was_called = true;
         result = original_call();
         original_boundary.set_outcome("HRESULT=0x{:08x}", static_cast<uint32_t>(result));
         if (result != S_OK) {
@@ -1961,7 +2154,27 @@ HRESULT D3D12Hook::present_common(IDXGISwapChain3* swap_chain, const char* kind,
             static_cast<uint32_t>(result), static_cast<uint32_t>(device_removed_reason));
     }
 
-    if (xefg_present.suppress_render_callbacks) {
+    if (defer_renderer_resume) {
+        compatibility::d3d12::diagnostics::log_bounded_event("renderer_resume_gate", "deferred_present", "original_return",
+            "origin_factory_sequence={} hook_generation={} actual_swapchain=0x{:x} thread_id={} kind={} original_called={} test_present={} HRESULT=0x{:08x}",
+            d3d12->m_renderer_resume_factory_sequence,
+            compatibility::d3d12::diagnostics::current_context().hook_generation,
+            reinterpret_cast<uintptr_t>(swap_chain), GetCurrentThreadId(), kind, original_was_called, is_test_present,
+            static_cast<uint32_t>(result));
+        if (original_was_called && !is_test_present && result == S_OK) {
+            d3d12->m_defer_renderer_resume_after_factory = false;
+            d3d12->m_renderer_resume_gate_arm_log_pending = false;
+            d3d12->m_renderer_resume_trace_pending = true;
+            compatibility::d3d12::diagnostics::log_event("renderer_resume_gate", "gate", "released",
+                "origin_factory_sequence={} hook_generation={} actual_swapchain=0x{:x} thread_id={} kind={} original_called=true test_present=false HRESULT=0x{:08x}",
+                d3d12->m_renderer_resume_factory_sequence,
+                compatibility::d3d12::diagnostics::current_context().hook_generation,
+                reinterpret_cast<uintptr_t>(swap_chain), GetCurrentThreadId(), kind, static_cast<uint32_t>(result));
+        }
+        g_framework->note_present_activity();
+        compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_post_present", "skipped",
+            "kind={} reason=post_factory_renderer_resume_gate", kind);
+    } else if (xefg_present.suppress_render_callbacks) {
         // present_common already holds hook_monitor_mutex. Keep the monitor
         // alive without running renderer, GPU commit, or mod callbacks.
         g_framework->note_present_activity();
@@ -1979,6 +2192,17 @@ HRESULT D3D12Hook::present_common(IDXGISwapChain3* swap_chain, const char* kind,
     }
 
     d3d12->m_inside_present = false;
+    if (trace_renderer_resume) {
+        compatibility::d3d12::diagnostics::log_event("renderer_resume_gate", "next_renderer_resume", "return",
+            "origin_factory_sequence={} hook_generation={} actual_swapchain=0x{:x} thread_id={} kind={} original_called={} HRESULT=0x{:08x}",
+            d3d12->m_renderer_resume_factory_sequence,
+            compatibility::d3d12::diagnostics::current_context().hook_generation,
+            reinterpret_cast<uintptr_t>(swap_chain), GetCurrentThreadId(), kind, original_was_called,
+            static_cast<uint32_t>(result));
+        d3d12->m_renderer_resume_trace_pending = false;
+        d3d12->m_renderer_resume_factory_sequence = 0;
+        d3d12->m_renderer_resume_factory_result = 0;
+    }
     common_boundary.set_outcome("HRESULT=0x{:08x}", static_cast<uint32_t>(result));
     return result;
 }
@@ -2198,7 +2422,7 @@ HRESULT WINAPI D3D12Hook::present1(IDXGISwapChain1* swap_chain, UINT sync_interv
         reinterpret_cast<uintptr_t>(d3d12->get_device()), reinterpret_cast<uintptr_t>(d3d12->get_command_queue()));
     const auto result = present_common(swap_chain3.Get(), "Present1", reinterpret_cast<void*>(original), [swap_chain, sync_interval, flags, parameters, original]() {
         return original(swap_chain, sync_interval, flags, parameters);
-    }, false);
+    }, false, (flags & DXGI_PRESENT_TEST) != 0);
     return return_with_trace(result, "present_common");
 }
 

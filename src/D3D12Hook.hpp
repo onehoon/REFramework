@@ -173,7 +173,11 @@ protected:
     uint64_t begin_tracked_xefg_resize_event(IDXGISwapChain3* swapchain, XeFGResizeLifecycle::EventKind kind, bool top_level);
     void hook_impl();
 	static HRESULT WINAPI present1(IDXGISwapChain1* swap_chain, UINT sync_interval, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters);
-    static HRESULT present_common(IDXGISwapChain3* swap_chain, const char* kind, void* original_present, std::function<HRESULT()> original_call, bool allow_phase_transition);
+    static HRESULT present_common(IDXGISwapChain3* swap_chain, const char* kind, void* original_present,
+        std::function<HRESULT()> original_call, bool allow_phase_transition, bool is_test_present);
+    void arm_renderer_resume_gate(std::uint64_t factory_sequence, std::int32_t factory_result) noexcept;
+    void clear_renderer_resume_gate() noexcept;
+    void log_renderer_resume_gate_arm(IDXGISwapChain3* swapchain);
     struct XeFGHookPreparation {
         std::unique_ptr<VtableHook> hook{};
         const char* failure_reason{};
@@ -220,6 +224,11 @@ protected:
     bool m_is_phase_1{ true };
     bool m_inside_present{false};
     bool m_ignore_next_present{false};
+    bool m_defer_renderer_resume_after_factory{};
+    bool m_renderer_resume_gate_arm_log_pending{};
+    bool m_renderer_resume_trace_pending{};
+    std::uint64_t m_renderer_resume_factory_sequence{};
+    std::int32_t m_renderer_resume_factory_result{};
     std::atomic<uint64_t> m_present_entry_count{0};
     std::atomic<std::chrono::steady_clock::rep> m_last_present_entry_ticks{0};
     void* m_last_logged_present_swapchain{ nullptr };
