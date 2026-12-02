@@ -185,6 +185,10 @@ protected:
 
     XeFGHookPreparation prepare_xefg_instance_hook(IDXGISwapChain3* swapchain);
     bool promote_existing_native_instance_hook() noexcept;
+    bool attach_native_instance_hook(IDXGISwapChain3* swapchain, bool require_all_methods);
+    bool restore_native_phase1_present_hook(const char* reason) noexcept;
+    bool is_current_native_reattach(uint64_t hook_generation, uint64_t factory_sequence) const noexcept;
+    void clear_native_reattach_policy() noexcept;
     bool apply_xefg_binding_request(
         IDXGISwapChain3* swapchain,
         ID3D12CommandQueue* command_queue,
@@ -220,6 +224,12 @@ protected:
     bool m_is_phase_1{ true };
     bool m_inside_present{false};
     bool m_ignore_next_present{false};
+    uint64_t m_hook_lifecycle_generation{};
+    uint64_t m_native_reattach_factory_sequence{};
+    uint32_t m_native_reattach_attempt_count{};
+    bool m_pending_native_reattach{};
+    bool m_native_reattach_resume_pending{};
+    bool m_native_reattach_test_logged{};
     std::atomic<uint64_t> m_present_entry_count{0};
     std::atomic<std::chrono::steady_clock::rep> m_last_present_entry_ticks{0};
     void* m_last_logged_present_swapchain{ nullptr };
