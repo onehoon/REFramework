@@ -35,7 +35,6 @@ thread_local bool g_inside_d3d12_hook = false;
 namespace {
 
 compatibility::d3d12::FactoryTransitionState g_d3d12_factory_transition{};
-std::atomic<uint64_t> g_d3d12_hook_lifecycle_generation{};
 
 void log_xefg_rebind(std::string_view stage, const char* reason, uint64_t generation, IDXGISwapChain3* old_swapchain, IDXGISwapChain3* new_swapchain, ID3D12CommandQueue* old_queue, ID3D12CommandQueue* new_queue, bool old_observe_only, bool new_observe_only) {
     if (stage == "failed") {
@@ -208,27 +207,6 @@ std::optional<SwapchainVtableSnapshot> snapshot_swapchain(IUnknown* object) {
 
     return SwapchainVtableSnapshot{
         .object = swapchain.Get(),
-        .vtable = vtable,
-        .present = read_vtable_slot(vtable, 8),
-        .resize_buffers = read_vtable_slot(vtable, 13),
-        .resize_target = read_vtable_slot(vtable, 14),
-        .present1 = read_vtable_slot(vtable, 22),
-        .resize_buffers1 = read_vtable_slot(vtable, 39),
-    };
-}
-
-std::optional<SwapchainVtableSnapshot> snapshot_swapchain_vtable(IUnknown* object) {
-    if (object == nullptr || !is_readable(object, sizeof(void*))) {
-        return std::nullopt;
-    }
-
-    auto vtable = *reinterpret_cast<void***>(object);
-    if (!is_readable(vtable, sizeof(void*))) {
-        return std::nullopt;
-    }
-
-    return SwapchainVtableSnapshot{
-        .object = object,
         .vtable = vtable,
         .present = read_vtable_slot(vtable, 8),
         .resize_buffers = read_vtable_slot(vtable, 13),
@@ -482,146 +460,6 @@ bool D3D12Hook::promote_existing_native_instance_hook() noexcept {
     return present_ok && present1_ok && resize_buffers_ok && resize_target_ok && resize_buffers1_ok;
 }
 
-bool D3D12Hook::attach_native_instance_hook(IDXGISwapChain3* swap_chain, bool require_all_methods) {
-    if (swap_chain == nullptr) {
-        return false;
-    }
-
-    m_present_hook.reset();
-    if (!require_all_methods
-        || m_native_reattach_attempt_count <= 3
-        || m_native_reattach_attempt_count % 64 == 0) {
-        compatibility::d3d12::diagnostics::log_event("lifecycle", "instance_attach", "begin",
-            "source=native swapchain=0x{:x} phase=phase1", reinterpret_cast<uintptr_t>(swap_chain));
-    }
-
-    std::unique_ptr<VtableHook> hook;
-    bool methods_installed{};
-    try {
-        hook = std::make_unique<VtableHook>(Address{swap_chain});
-        const auto present_ok = hook->hook_method(8, Address{reinterpret_cast<void*>(&D3D12Hook::present)});
-        const auto present1_ok = hook->hook_method(22, Address{reinterpret_cast<void*>(&D3D12Hook::present1)});
-        const auto resize_buffers_ok = hook->hook_method(13, Address{reinterpret_cast<void*>(&D3D12Hook::resize_buffers)});
-        const auto resize_target_ok = hook->hook_method(14, Address{reinterpret_cast<void*>(&D3D12Hook::resize_target)});
-        methods_installed = present_ok && present1_ok && resize_buffers_ok && resize_target_ok;
-        if (require_all_methods && !methods_installed) {
-            if (m_native_reattach_attempt_count <= 3 || m_native_reattach_attempt_count % 64 == 0) {
-                spdlog::error("[D3D12][NativeReattach] stage = instance_attach_failed, reason = hook_method_failed, swapchain = 0x{:x}, Present = {}, Present1 = {}, ResizeBuffers = {}, ResizeTarget = {}",
-                    reinterpret_cast<uintptr_t>(swap_chain), present_ok, present1_ok, resize_buffers_ok, resize_target_ok);
-            }
-            return false;
-        }
-    } catch (const std::exception& e) {
-        if (!require_all_methods) {
-            throw;
-        }
-        if (m_native_reattach_attempt_count <= 3 || m_native_reattach_attempt_count % 64 == 0) {
-            spdlog::error("[D3D12][NativeReattach] stage = instance_attach_failed, reason = exception, swapchain = 0x{:x}, what = {}",
-                reinterpret_cast<uintptr_t>(swap_chain), e.what());
-        }
-        return false;
-    } catch (...) {
-        if (!require_all_methods) {
-            throw;
-        }
-        if (m_native_reattach_attempt_count <= 3 || m_native_reattach_attempt_count % 64 == 0) {
-            spdlog::error("[D3D12][NativeReattach] stage = instance_attach_failed, reason = unknown_exception, swapchain = 0x{:x}",
-                reinterpret_cast<uintptr_t>(swap_chain));
-        }
-        return false;
-    }
-
-    m_swapchain_hook = std::move(hook);
-    compatibility::d3d12::diagnostics::note_instance_attached(swap_chain);
-
-    void* instance_vtable = nullptr;
-    const auto instance_snapshot = require_all_methods
-        ? snapshot_swapchain_vtable(swap_chain)
-        : snapshot_swapchain(swap_chain);
-    if (instance_snapshot.has_value()) {
-        const auto& snapshot = *instance_snapshot;
-        instance_vtable = snapshot.vtable;
-        const auto instance_present_original = m_swapchain_hook->get_method<decltype(D3D12Hook::present)*>(8);
-        if (XeFGCompatibility::is_debug_log_enabled()) spdlog::info("[D3D12][HookInstall] phase = instance, swapchain = 0x{:x}, vtable = 0x{:x}, Present[8].original = 0x{:x}, Present[8].owner = {}, ResizeBuffers[13] = 0x{:x}, ResizeTarget[14] = 0x{:x}",
-            reinterpret_cast<uintptr_t>(swap_chain),
-            reinterpret_cast<uintptr_t>(snapshot.vtable),
-            reinterpret_cast<uintptr_t>(instance_present_original),
-            describe_address(reinterpret_cast<void*>(instance_present_original)),
-            reinterpret_cast<uintptr_t>(snapshot.resize_buffers),
-            reinterpret_cast<uintptr_t>(snapshot.resize_target));
-    }
-
-    m_is_phase_1 = false;
-    m_hooked = true;
-
-    if (XeFGCompatibility::is_debug_log_enabled()) spdlog::info("[D3D12][PhaseTransition] phase1 -> instance, swapchain = 0x{:x}, vtable = 0x{:x}, xefg_module_loaded = {}",
-        reinterpret_cast<uintptr_t>(swap_chain),
-        reinterpret_cast<uintptr_t>(instance_vtable),
-        XeFGCompatibility::is_module_loaded());
-
-    return methods_installed;
-}
-
-bool D3D12Hook::restore_native_phase1_present_hook(const char* reason) noexcept {
-    if (m_present_hook != nullptr) {
-        return true;
-    }
-    if (s_swapchain_vtable == nullptr || s_swapchain_vtable[8] == reinterpret_cast<void*>(&D3D12Hook::present)) {
-        spdlog::error("[D3D12][NativeReattach] stage = discovery_restore_failed, reason = {}, global_present_slot = 0x{:x}",
-            reason != nullptr ? reason : "unknown",
-            reinterpret_cast<uintptr_t>(s_swapchain_vtable != nullptr ? s_swapchain_vtable[8] : nullptr));
-        return false;
-    }
-
-    try {
-        m_present_hook = std::make_unique<PointerHook>(&s_swapchain_vtable[8], reinterpret_cast<void*>(&D3D12Hook::present));
-        if (s_swapchain_vtable[8] != reinterpret_cast<void*>(&D3D12Hook::present)) {
-            m_present_hook.reset();
-            spdlog::error("[D3D12][NativeReattach] stage = discovery_restore_failed, reason = {}, global_present_slot_changed = true",
-                reason != nullptr ? reason : "unknown");
-            return false;
-        }
-
-        m_is_phase_1 = true;
-        m_hooked = true;
-        if (m_native_reattach_attempt_count <= 3 || m_native_reattach_attempt_count % 64 == 0) {
-            spdlog::info("[D3D12][NativeReattach] stage = discovery_restored, factory_sequence = {}, hook_generation = {}, reason = {}, global_present_slot = 0x{:x}, thread_id = {}",
-                m_native_reattach_factory_sequence,
-                m_hook_lifecycle_generation,
-                reason != nullptr ? reason : "unknown",
-                reinterpret_cast<uintptr_t>(s_swapchain_vtable[8]),
-                GetCurrentThreadId());
-        }
-        return true;
-    } catch (const std::exception& e) {
-        spdlog::error("[D3D12][NativeReattach] stage = discovery_restore_failed, reason = {}, what = {}",
-            reason != nullptr ? reason : "unknown", e.what());
-    } catch (...) {
-        spdlog::error("[D3D12][NativeReattach] stage = discovery_restore_failed, reason = {}, exception = unknown",
-            reason != nullptr ? reason : "unknown");
-    }
-
-    m_present_hook.reset();
-    return false;
-}
-
-bool D3D12Hook::is_current_native_reattach(uint64_t hook_generation, uint64_t factory_sequence) const noexcept {
-    return g_d3d12_hook == this
-        && m_hook_lifecycle_generation == hook_generation
-        && m_native_reattach_factory_sequence == factory_sequence
-        && m_pending_native_reattach
-        && m_is_phase_1
-        && m_swapchain_source == SwapchainSource::Native;
-}
-
-void D3D12Hook::clear_native_reattach_policy() noexcept {
-    m_pending_native_reattach = false;
-    m_native_reattach_resume_pending = false;
-    m_native_reattach_factory_sequence = 0;
-    m_native_reattach_attempt_count = 0;
-    m_native_reattach_test_logged = false;
-}
-
 bool D3D12Hook::apply_xefg_binding_request(
     IDXGISwapChain3* swapchain,
     ID3D12CommandQueue* command_queue,
@@ -638,11 +476,7 @@ bool D3D12Hook::apply_xefg_binding_request(
     }
 
     if (plan.disposition == XeFGPresentationSession::CandidateDisposition::Identical) {
-        const auto commit = m_xefg_session.commit_identical_candidate(plan, runtime);
-        if (commit.committed) {
-            clear_native_reattach_policy();
-        }
-        return commit.committed;
+        return m_xefg_session.commit_identical_candidate(plan, runtime).committed;
     }
 
     const bool candidate_matches_current_hook_target =
@@ -729,7 +563,6 @@ bool D3D12Hook::apply_xefg_binding_request(
             return false;
         }
 
-        clear_native_reattach_policy();
         sync_xefg_binding_aliases();
         if (!reuse_existing_native_instance_hook) {
             compatibility::d3d12::diagnostics::log_event("lifecycle", "instance_attach", "begin",
@@ -779,7 +612,6 @@ bool D3D12Hook::apply_xefg_binding_request(
         if (!commit.committed) {
             return false;
         }
-        clear_native_reattach_policy();
         sync_xefg_binding_aliases();
         if (commit.clear_resize_hold) {
             clear_xefg_resize_transition_hold(commit.resize_hold_reason);
@@ -812,7 +644,6 @@ bool D3D12Hook::apply_xefg_binding_request(
     if (!commit.committed) {
         return false;
     }
-    clear_native_reattach_policy();
     sync_xefg_binding_aliases();
     compatibility::d3d12::diagnostics::log_event("lifecycle", "instance_attach", "begin",
         "source=xefg_internal swapchain=0x{:x} queue=0x{:x} binding_generation={}",
@@ -859,7 +690,6 @@ bool D3D12Hook::bind_external_swapchain(IDXGISwapChain3* swapchain, ID3D12Comman
     m_present_hook.reset();
     m_swapchain_hook.reset();
     m_xefg_session.binding().clear();
-    clear_native_reattach_policy();
 
     m_swap_chain = swapchain;
     m_command_queue = command_queue;
@@ -1000,18 +830,11 @@ HRESULT WINAPI D3D12Hook::create_swapchain(IDXGIFactory4* factory, IUnknown* dev
 
     auto* current_hook = g_d3d12_hook;
     const bool hook_was_nullptr = current_hook == nullptr;
-    const auto previous_hook_generation = current_hook != nullptr
-        ? current_hook->m_hook_lifecycle_generation
-        : 0;
     const bool has_existing_ref_hook = current_hook != nullptr && g_framework->get_d3d12_hook() != nullptr;
     const bool active_xefg = current_hook != nullptr
         && current_hook->get_xefg_lifecycle_snapshot().active;
-    const bool native_ref_hook_reset = has_existing_ref_hook
-        && !active_xefg
-        && current_hook->m_hooked
-        && current_hook->m_swapchain_source == SwapchainSource::Native;
     const auto transition = compatibility::d3d12::begin_factory_transition(
-        g_d3d12_factory_transition, has_existing_ref_hook, active_xefg, native_ref_hook_reset);
+        g_d3d12_factory_transition, has_existing_ref_hook, active_xefg);
     const bool split_factory_transition = transition.split;
     if (split_factory_transition) {
         compatibility::d3d12::diagnostics::note_factory_transition(transition.sequence);
@@ -1110,9 +933,8 @@ HRESULT WINAPI D3D12Hook::create_swapchain(IDXGIFactory4* factory, IUnknown* dev
                 compatibility::d3d12::factory_transition_split_reason_name(transition.reason),
                 GetCurrentThreadId());
         } else if (completion.request_rehook) {
-            bool hook_result{};
             if (g_d3d12_hook == nullptr && g_framework->get_d3d12_hook() != nullptr) {
-                hook_result = g_framework->hook_d3d12();
+                const bool hook_result = g_framework->hook_d3d12();
                 spdlog::info("[D3D12][FactoryTransition] sequence = {}, stage = rehook, split_reason = {}, result = {}, thread_id = {}",
                     transition.sequence,
                     compatibility::d3d12::factory_transition_split_reason_name(transition.reason),
@@ -1127,38 +949,6 @@ HRESULT WINAPI D3D12Hook::create_swapchain(IDXGIFactory4* factory, IUnknown* dev
                     compatibility::d3d12::factory_transition_split_reason_name(transition.reason),
                     skip_reason,
                     GetCurrentThreadId());
-            }
-
-            if (completion.native_reattach_required) {
-                auto* const rehooked = g_d3d12_hook;
-                if (SUCCEEDED(result)
-                    && hook_result
-                    && rehooked != nullptr
-                    && rehooked->m_hooked
-                    && rehooked->m_hook_lifecycle_generation != previous_hook_generation
-                    && rehooked->m_is_phase_1
-                    && rehooked->m_swapchain_source == SwapchainSource::Native
-                    && rehooked->m_present_hook != nullptr) {
-                    rehooked->m_pending_native_reattach = true;
-                    rehooked->m_native_reattach_factory_sequence = g_d3d12_factory_transition.sequence;
-                    rehooked->m_native_reattach_attempt_count = 0;
-                    rehooked->m_native_reattach_test_logged = false;
-                    spdlog::info("[D3D12][NativeReattach] stage = armed, factory_sequence = {}, hook_generation = {}, hook = 0x{:x}, thread_id = {}",
-                        rehooked->m_native_reattach_factory_sequence,
-                        rehooked->m_hook_lifecycle_generation,
-                        reinterpret_cast<uintptr_t>(rehooked),
-                        GetCurrentThreadId());
-                } else {
-                    const auto reason = FAILED(result) ? "factory_failed"
-                        : !hook_result ? "rehook_failed_or_skipped"
-                        : rehooked == nullptr ? "rehook_missing"
-                        : rehooked->m_hook_lifecycle_generation == previous_hook_generation ? "hook_lifecycle_not_replaced"
-                        : rehooked->m_swapchain_source != SwapchainSource::Native ? "native_binding_not_active"
-                        : !rehooked->m_is_phase_1 || rehooked->m_present_hook == nullptr ? "phase1_discovery_not_ready"
-                        : "hook_not_active";
-                    spdlog::info("[D3D12][NativeReattach] stage = not_armed, factory_sequence = {}, reason = {}, factory_result = 0x{:08x}, rehook_result = {}, thread_id = {}",
-                        g_d3d12_factory_transition.sequence, reason, static_cast<uint32_t>(result), hook_result, GetCurrentThreadId());
-                }
             }
         } else {
             spdlog::info("[D3D12][FactoryTransition] sequence = {}, stage = exit, split_reason = {}, in_flight = {}, rehook_required = false, thread_id = {}",
@@ -1232,10 +1022,8 @@ void D3D12Hook::hook_streamline(HMODULE dlssg_module) try {
 }
 
 bool D3D12Hook::hook() {
-    m_hook_lifecycle_generation = g_d3d12_hook_lifecycle_generation.fetch_add(1, std::memory_order_relaxed) + 1;
-    clear_native_reattach_policy();
     spdlog::info("Hooking D3D12");
-    spdlog::info("[D3D12][HookLifecycle] action = hook, reason = initial_or_reinitialize, hook_generation = {}", m_hook_lifecycle_generation);
+    spdlog::info("[D3D12][HookLifecycle] action = hook, reason = initial_or_reinitialize");
 
     XeFGCompatibility::install_already_loaded_runtimes();
 
@@ -1650,7 +1438,6 @@ bool D3D12Hook::unhook() {
     clear_xefg_resize_transition_hold("unhook");
     m_xefg_session.detached_state() = {};
     m_xefg_session.clear_monitor_state();
-    clear_native_reattach_policy();
 
     if (!m_hooked && !m_xefg_session.binding().complete()) {
         return true;
@@ -1773,7 +1560,7 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
 
     if (should_log_present && XeFGCompatibility::is_debug_log_enabled()) {
         void* present_vtable = nullptr;
-        if (const auto snapshot = snapshot_swapchain_vtable(swap_chain)) {
+        if (const auto snapshot = snapshot_swapchain(swap_chain)) {
             present_vtable = snapshot->vtable;
         }
 
@@ -1816,215 +1603,47 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
         return return_with_trace(result, "untracked_original");
     }
 
-    const auto call_original_without_renderer = [&]() {
-        ++g_present_depth;
-        utility::ScopeGuard depth_guard{[]() { --g_present_depth; }};
-        return present_fn(swap_chain, sync_interval, flags, r9);
-    };
-
-    if (d3d12->m_pending_native_reattach
-        && d3d12->m_is_phase_1
-        && d3d12->m_swapchain_source == SwapchainSource::Native) {
-        auto* const pending_hook = d3d12;
-        const auto hook_generation = d3d12->m_hook_lifecycle_generation;
-        const auto factory_sequence = d3d12->m_native_reattach_factory_sequence;
-        const auto log_passthrough_once = [&](const char* reason, HRESULT result, bool original_called) {
-            auto* const current = g_d3d12_hook;
-            if (current != pending_hook || current->m_hook_lifecycle_generation != hook_generation) {
-                spdlog::info("[D3D12][NativeReattach] stage = lifecycle_replaced, factory_sequence = {}, hook_generation = {}, reason = {}, result = 0x{:08x}, thread_id = {}",
-                    factory_sequence, hook_generation, reason, static_cast<uint32_t>(result), GetCurrentThreadId());
-                return;
-            }
-            if (!current->m_native_reattach_test_logged) {
-                spdlog::info("[D3D12][NativeReattach] stage = passthrough, factory_sequence = {}, hook_generation = {}, reason = {}, original = 0x{:x}, actual_swapchain = 0x{:x}, flags = 0x{:x}, original_called = {}, result = 0x{:08x}, thread_id = {}",
-                    factory_sequence, hook_generation, reason,
-                    reinterpret_cast<uintptr_t>(present_fn), reinterpret_cast<uintptr_t>(swap_chain),
-                    flags, original_called, static_cast<uint32_t>(result), GetCurrentThreadId());
-                current->m_native_reattach_test_logged = true;
-            }
-        };
-
-        if (pending_hook->m_ignore_next_present) {
-            pending_hook->m_ignore_next_present = false;
-            if (g_framework != nullptr) {
-                g_framework->note_present_activity();
-            }
-            log_passthrough_once("ignore_next_present", S_OK, false);
-            return return_with_trace(S_OK, "native_reattach_ignored");
-        }
-
-        if (g_present_depth > 0) {
-            if (g_present_depth > 1 || present_fn == &D3D12Hook::present) {
-                if (g_framework != nullptr) {
-                    g_framework->note_present_activity();
-                }
-                log_passthrough_once("recursive_short_circuit", S_OK, false);
-                return return_with_trace(S_OK, "native_reattach_recursion_guard");
-            }
-
-            const auto result = call_original_without_renderer();
-            if (g_framework != nullptr) {
-                g_framework->note_present_activity();
-            }
-            log_passthrough_once("nested_present", result, true);
-            return return_with_trace(result, "native_reattach_nested_original");
-        }
-
-        if ((flags & DXGI_PRESENT_TEST) != 0) {
-            if (present_fn == &D3D12Hook::present) {
-                log_passthrough_once("test_present_has_no_safe_original", E_FAIL, false);
-                return return_with_trace(E_FAIL, "native_reattach_test_no_original");
-            }
-            const auto result = call_original_without_renderer();
-            if (g_framework != nullptr) {
-                g_framework->note_present_activity();
-            }
-            log_passthrough_once("present_test", result, true);
-            return return_with_trace(result, "native_reattach_test_original");
-        }
-
-        if (present_fn == &D3D12Hook::present || pending_hook->m_present_hook == nullptr) {
-            log_passthrough_once("no_safe_phase1_original", E_FAIL, false);
-            return return_with_trace(forward_late("native_reattach_no_safe_original"), "native_reattach_no_safe_original");
-        }
-
-        const auto attempt = ++pending_hook->m_native_reattach_attempt_count;
-        const bool log_attempt = attempt <= 3 || attempt % 64 == 0;
-        const auto swapchain_snapshot = snapshot_swapchain_vtable(swap_chain);
-        const auto global_present_slot_before = s_swapchain_vtable != nullptr ? s_swapchain_vtable[8] : nullptr;
-        const auto remove_result = pending_hook->m_present_hook->remove();
-        const auto global_present_slot_after = s_swapchain_vtable != nullptr ? s_swapchain_vtable[8] : nullptr;
-        const bool global_hook_removed = s_swapchain_vtable == nullptr
-            ? remove_result
-            : global_present_slot_after != reinterpret_cast<void*>(&D3D12Hook::present);
-
-        if (!global_hook_removed) {
-            if (log_attempt) {
-                spdlog::warn("[D3D12][NativeReattach] stage = global_hook_remove_failed, factory_sequence = {}, hook_generation = {}, attempt = {}, original = 0x{:x}, actual_swapchain = 0x{:x}, global_present_slot = 0x{:x}, remove_result = {}, thread_id = {}",
-                    factory_sequence, hook_generation, attempt,
-                    reinterpret_cast<uintptr_t>(present_fn), reinterpret_cast<uintptr_t>(swap_chain),
-                    reinterpret_cast<uintptr_t>(global_present_slot_after), remove_result, GetCurrentThreadId());
-                spdlog::info("[D3D12][NativeReattach] stage = hooked_fallback_original_enter, factory_sequence = {}, hook_generation = {}, attempt = {}, original = 0x{:x}, physical_swapchain = 0x{:x}, flags = 0x{:x}, original_called = true, thread_id = {}",
-                    factory_sequence, hook_generation, attempt,
-                    reinterpret_cast<uintptr_t>(present_fn), reinterpret_cast<uintptr_t>(swap_chain), flags, GetCurrentThreadId());
-            }
-            const auto result = call_original_without_renderer();
-            if (g_framework != nullptr) {
-                g_framework->note_present_activity();
-            }
-            if (log_attempt) {
-                spdlog::info("[D3D12][NativeReattach] stage = hooked_fallback_original_return, factory_sequence = {}, hook_generation = {}, attempt = {}, result = 0x{:08x}, thread_id = {}",
-                    factory_sequence, hook_generation, attempt, static_cast<uint32_t>(result), GetCurrentThreadId());
-            }
-            return return_with_trace(result, "native_reattach_remove_failed_original");
-        }
-
-        pending_hook->m_present_hook.reset();
-        pending_hook->m_hooked = false;
-        pending_hook->m_inside_present = true;
-        utility::ScopeGuard inside_present_guard{[pending_hook, hook_generation]() {
-            auto* const current = g_d3d12_hook;
-            if (current == pending_hook && current->m_hook_lifecycle_generation == hook_generation) {
-                current->m_inside_present = false;
-            }
-        }};
-
-        const auto physical_vtable = swapchain_snapshot.has_value() ? swapchain_snapshot->vtable : nullptr;
-        const auto physical_present_slot = swapchain_snapshot.has_value() ? swapchain_snapshot->present : nullptr;
-        if (log_attempt) {
-            spdlog::info("[D3D12][NativeReattach] stage = global_hook_removed, factory_sequence = {}, hook_generation = {}, attempt = {}, hook = 0x{:x}, global_vtable = 0x{:x}, global_present_before = 0x{:x}, global_present_after = 0x{:x}, remove_result = {}, physical_swapchain = 0x{:x}, physical_vtable = 0x{:x}, physical_present_slot = 0x{:x}, thread_id = {}",
-                factory_sequence, hook_generation, attempt,
-                reinterpret_cast<uintptr_t>(pending_hook), reinterpret_cast<uintptr_t>(s_swapchain_vtable),
-                reinterpret_cast<uintptr_t>(global_present_slot_before), reinterpret_cast<uintptr_t>(global_present_slot_after), remove_result,
-                reinterpret_cast<uintptr_t>(swap_chain), reinterpret_cast<uintptr_t>(physical_vtable),
-                reinterpret_cast<uintptr_t>(physical_present_slot), GetCurrentThreadId());
-            spdlog::info("[D3D12][NativeReattach] stage = unhooked_original_enter, factory_sequence = {}, hook_generation = {}, attempt = {}, original = 0x{:x}, physical_swapchain = 0x{:x}, flags = 0x{:x}, original_called = true, thread_id = {}",
-                factory_sequence, hook_generation, attempt,
-                reinterpret_cast<uintptr_t>(present_fn), reinterpret_cast<uintptr_t>(swap_chain), flags, GetCurrentThreadId());
-        }
-
-        HRESULT result{};
-        try {
-            result = call_original_without_renderer();
-        } catch (...) {
-            auto* const current = g_d3d12_hook;
-            if (current == pending_hook && current->is_current_native_reattach(hook_generation, factory_sequence)) {
-                if (!current->restore_native_phase1_present_hook("original_present_exception")) {
-                    current->clear_native_reattach_policy();
-                    current->unhook();
-                }
-            }
-            throw;
-        }
-
-        if (g_framework != nullptr) {
-            g_framework->note_present_activity();
-        }
-        if (log_attempt) {
-            spdlog::info("[D3D12][NativeReattach] stage = unhooked_original_return, factory_sequence = {}, hook_generation = {}, attempt = {}, original = 0x{:x}, physical_swapchain = 0x{:x}, flags = 0x{:x}, original_called = true, result = 0x{:08x}, thread_id = {}",
-                factory_sequence, hook_generation, attempt,
-                reinterpret_cast<uintptr_t>(present_fn), reinterpret_cast<uintptr_t>(swap_chain), flags,
-                static_cast<uint32_t>(result), GetCurrentThreadId());
-        }
-
-        auto* const current = g_d3d12_hook;
-        const bool same_lifecycle = current == pending_hook
-            && current->is_current_native_reattach(hook_generation, factory_sequence);
-        if (!same_lifecycle) {
-            spdlog::info("[D3D12][NativeReattach] stage = lifecycle_replaced, factory_sequence = {}, hook_generation = {}, attempt = {}, current_hook = 0x{:x}, result = 0x{:08x}, thread_id = {}",
-                factory_sequence, hook_generation, attempt,
-                reinterpret_cast<uintptr_t>(current), static_cast<uint32_t>(result), GetCurrentThreadId());
-            return return_with_trace(result, "native_reattach_lifecycle_replaced");
-        }
-
-        current->m_inside_present = false;
-        if (result == S_OK) {
-            if (log_attempt) {
-                spdlog::info("[D3D12][NativeReattach] stage = instance_attach_begin, factory_sequence = {}, hook_generation = {}, attempt = {}, original = 0x{:x}, physical_swapchain = 0x{:x}, flags = 0x{:x}, original_called = true, original_result = 0x{:08x}, thread_id = {}",
-                    factory_sequence, hook_generation, attempt,
-                    reinterpret_cast<uintptr_t>(present_fn), reinterpret_cast<uintptr_t>(swap_chain), flags,
-                    static_cast<uint32_t>(result), GetCurrentThreadId());
-            }
-
-            const bool attached = current->attach_native_instance_hook(swap_chain, true);
-            if (attached) {
-                current->m_swap_chain = swap_chain;
-                current->m_pending_native_reattach = false;
-                current->m_native_reattach_resume_pending = true;
-                const auto attached_snapshot = snapshot_swapchain_vtable(swap_chain);
-                const auto instance_original = current->m_swapchain_hook->get_method<PresentFn>(8);
-                const auto instance_present = attached_snapshot.has_value() ? attached_snapshot->present : nullptr;
-                spdlog::info("[D3D12][NativeReattach] stage = instance_attach_end, result = success, factory_sequence = {}, hook_generation = {}, attempt = {}, original = 0x{:x}, physical_swapchain = 0x{:x}, flags = 0x{:x}, original_called = true, original_result = 0x{:08x}, vtable = 0x{:x}, Present[8].current = 0x{:x}, Present[8].original = 0x{:x}, Present1[22].original = 0x{:x}, thread_id = {}",
-                    factory_sequence, hook_generation, attempt,
-                    reinterpret_cast<uintptr_t>(present_fn), reinterpret_cast<uintptr_t>(swap_chain), flags,
-                    static_cast<uint32_t>(result),
-                    reinterpret_cast<uintptr_t>(attached_snapshot.has_value() ? attached_snapshot->vtable : nullptr),
-                    reinterpret_cast<uintptr_t>(instance_present), reinterpret_cast<uintptr_t>(instance_original),
-                    reinterpret_cast<uintptr_t>(current->m_swapchain_hook->get_method<decltype(D3D12Hook::present1)*>(22)),
-                    GetCurrentThreadId());
-                spdlog::info("[D3D12][NativeReattach] stage = next_renderer_callback_pending, factory_sequence = {}, hook_generation = {}, swapchain = 0x{:x}",
-                    factory_sequence, hook_generation, reinterpret_cast<uintptr_t>(swap_chain));
-                return return_with_trace(result, "native_reattach_instance_attached");
-            }
-
-            current->m_is_phase_1 = true;
-            current->m_hooked = false;
-            if (!current->restore_native_phase1_present_hook("instance_attach_failed")) {
-                current->clear_native_reattach_policy();
-                current->unhook();
-            }
-            return return_with_trace(result, "native_reattach_instance_attach_failed");
-        }
-
-        if (!current->restore_native_phase1_present_hook("original_present_not_s_ok")) {
-            current->clear_native_reattach_policy();
-            current->unhook();
-        }
-        return return_with_trace(result, "native_reattach_discovery_restored");
-    }
-
     if (d3d12->m_is_phase_1) {
-        d3d12->attach_native_instance_hook(swap_chain, false);
+        // Remove the present hook, we will just rely on the vtable hook below
+        // because we don't want to cause any conflicts with other hooks
+        // vtable hooks are the least intrusive
+        // And doing a global pointer replacement seems to have
+        // conflicts with Streamline's hooks, causing unexplainable crashes
+        d3d12->m_present_hook.reset();
+
+        // vtable hook the swapchain instead of global hooking
+        // this seems safer for whatever reason
+        // if we globally hook the vtable pointers, it causes all sorts of weird conflicts with other hooks
+        // dont hook present though via this hook so other hooks dont get confused
+        compatibility::d3d12::diagnostics::log_event("lifecycle", "instance_attach", "begin",
+            "source=native swapchain=0x{:x} phase=phase1", reinterpret_cast<uintptr_t>(swap_chain));
+        d3d12->m_swapchain_hook = std::make_unique<VtableHook>(swap_chain);
+        //d3d12->m_swapchain_hook->hook_method(2, (uintptr_t)&D3D12Hook::release);
+        d3d12->m_swapchain_hook->hook_method(8, (uintptr_t)&D3D12Hook::present);
+        d3d12->m_swapchain_hook->hook_method(22, (uintptr_t)&D3D12Hook::present1);
+        d3d12->m_swapchain_hook->hook_method(13, (uintptr_t)&D3D12Hook::resize_buffers);
+        d3d12->m_swapchain_hook->hook_method(14, (uintptr_t)&D3D12Hook::resize_target);
+        compatibility::d3d12::diagnostics::note_instance_attached(swap_chain);
+
+        void* instance_vtable = nullptr;
+        if (const auto snapshot = snapshot_swapchain(swap_chain)) {
+            instance_vtable = snapshot->vtable;
+            const auto instance_present_original = d3d12->m_swapchain_hook->get_method<decltype(D3D12Hook::present)*>(8);
+            if (XeFGCompatibility::is_debug_log_enabled()) spdlog::info("[D3D12][HookInstall] phase = instance, swapchain = 0x{:x}, vtable = 0x{:x}, Present[8].original = 0x{:x}, Present[8].owner = {}, ResizeBuffers[13] = 0x{:x}, ResizeTarget[14] = 0x{:x}",
+                reinterpret_cast<uintptr_t>(swap_chain),
+                reinterpret_cast<uintptr_t>(snapshot->vtable),
+                reinterpret_cast<uintptr_t>(instance_present_original),
+                describe_address(reinterpret_cast<void*>(instance_present_original)),
+                reinterpret_cast<uintptr_t>(snapshot->resize_buffers),
+                reinterpret_cast<uintptr_t>(snapshot->resize_target));
+        }
+
+        d3d12->m_is_phase_1 = false;
+
+        if (XeFGCompatibility::is_debug_log_enabled()) spdlog::info("[D3D12][PhaseTransition] phase1 -> instance, swapchain = 0x{:x}, vtable = 0x{:x}, xefg_module_loaded = {}",
+            reinterpret_cast<uintptr_t>(swap_chain),
+            reinterpret_cast<uintptr_t>(instance_vtable),
+            XeFGCompatibility::is_module_loaded());
 
         present_fn = d3d12->m_swapchain_hook->get_method<decltype(D3D12Hook::present)*>(8);
     }
@@ -2106,25 +1725,11 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
         return return_with_trace(S_OK, "recursion_guard");
     }
 
-    const bool native_reattach_resume_callback = d3d12->m_native_reattach_resume_pending
-        && d3d12->m_swapchain_source == SwapchainSource::Native;
-    if (native_reattach_resume_callback) {
-        spdlog::info("[D3D12][NativeReattach] stage = next_renderer_callback_enter, factory_sequence = {}, hook_generation = {}, kind = Present, swapchain = 0x{:x}, thread_id = {}",
-            d3d12->m_native_reattach_factory_sequence, d3d12->m_hook_lifecycle_generation,
-            reinterpret_cast<uintptr_t>(swap_chain), GetCurrentThreadId());
-    }
-
     if (d3d12->m_on_present) {
         compatibility::d3d12::diagnostics::Boundary callback_boundary{"present", "m_on_present"};
         callback_boundary.set_outcome("callback_in_progress");
         d3d12->m_on_present(*d3d12);
         callback_boundary.set_outcome("callback_returned");
-        if (native_reattach_resume_callback) {
-            d3d12->m_native_reattach_resume_pending = false;
-            spdlog::info("[D3D12][NativeReattach] stage = next_renderer_callback_return, factory_sequence = {}, hook_generation = {}, kind = Present, swapchain = 0x{:x}, thread_id = {}",
-                d3d12->m_native_reattach_factory_sequence, d3d12->m_hook_lifecycle_generation,
-                reinterpret_cast<uintptr_t>(swap_chain), GetCurrentThreadId());
-        }
     } else {
         compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_present", "skipped", "reason=no_callback");
     }
@@ -2309,28 +1914,15 @@ HRESULT D3D12Hook::present_common(IDXGISwapChain3* swap_chain, const char* kind,
         }
     }
 
-    const bool native_reattach_resume_callback = d3d12->m_native_reattach_resume_pending
-        && d3d12->m_swapchain_source == SwapchainSource::Native;
     if (!xefg_present.suppress_render_callbacks && d3d12->m_on_present) {
         if (post_resize.capture_renderer_snapshots && g_framework != nullptr) {
             g_framework->log_d3d12_resize_snapshot("present_pre_render_callback", xefg_present.resize_event_id);
-        }
-        if (native_reattach_resume_callback) {
-            spdlog::info("[D3D12][NativeReattach] stage = next_renderer_callback_enter, factory_sequence = {}, hook_generation = {}, kind = {}, swapchain = 0x{:x}, thread_id = {}",
-                d3d12->m_native_reattach_factory_sequence, d3d12->m_hook_lifecycle_generation,
-                kind, reinterpret_cast<uintptr_t>(swap_chain), GetCurrentThreadId());
         }
         compatibility::d3d12::diagnostics::Boundary callback_boundary{"present", "m_on_present", false,
             "kind={} renderer_callback_skipped=false", kind};
         callback_boundary.set_outcome("callback_in_progress");
         d3d12->m_on_present(*d3d12);
         callback_boundary.set_outcome("callback_returned");
-        if (native_reattach_resume_callback) {
-            d3d12->m_native_reattach_resume_pending = false;
-            spdlog::info("[D3D12][NativeReattach] stage = next_renderer_callback_return, factory_sequence = {}, hook_generation = {}, kind = {}, swapchain = 0x{:x}, thread_id = {}",
-                d3d12->m_native_reattach_factory_sequence, d3d12->m_hook_lifecycle_generation,
-                kind, reinterpret_cast<uintptr_t>(swap_chain), GetCurrentThreadId());
-        }
 
         if (post_resize.capture_renderer_snapshots && g_framework != nullptr) {
             g_framework->log_d3d12_resize_snapshot("present_post_render_callback", xefg_present.resize_event_id);
