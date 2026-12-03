@@ -24,7 +24,6 @@
 
 #include "D3D12Hook.hpp"
 #include "compatibility/d3d12/D3D12FactoryTransition.hpp"
-#include "compatibility/d3d12/D3D12PresentDiagnostics.hpp"
 #include "compatibility/xefg/XeFGCompatibility.hpp"
 #include "compatibility/xefg/XeFGCandidateHandoff.hpp"
 #include "compatibility/xefg/XeFGDiscovery.hpp"
@@ -123,13 +122,12 @@ Fn resolve_late_swapchain_target(IUnknown* swapchain, size_t slot, Fn self) noex
 
 std::string describe_address(void* address);
 
-void log_late_callback(std::string_view kind, IUnknown* swapchain, size_t slot, void* target, const char* action,
-    const char* reason = nullptr, std::optional<HRESULT> result = std::nullopt) {
+void log_late_callback(std::string_view kind, IUnknown* swapchain, size_t slot, void* target, const char* action, const char* reason = nullptr) {
     if (!XeFGCompatibility::is_debug_log_enabled() && g_d3d12_factory_transition.in_flight == 0) {
         return;
     }
 
-    constexpr uint32_t max_late_callback_logs = 64;
+    constexpr uint32_t max_late_callback_logs = 32;
     static std::atomic<uint32_t> logged_late_callbacks{0};
     const auto log_index = logged_late_callbacks.fetch_add(1, std::memory_order_relaxed);
     if (log_index >= max_late_callback_logs) {
@@ -139,20 +137,14 @@ void log_late_callback(std::string_view kind, IUnknown* swapchain, size_t slot, 
         return;
     }
 
-    const auto context = compatibility::d3d12::diagnostics::current_context();
-    spdlog::info("[D3D12][LateCallback] kind = {}, action = {}, swapchain = 0x{:x}, slot = {}, target = 0x{:x}, owner = {}, reason = {}, factory_sequence = {}, hook_generation = {}, present_call = {}, thread_id = {}, result = {}",
+    spdlog::info("[D3D12][LateCallback] kind = {}, action = {}, swapchain = 0x{:x}, slot = {}, target = 0x{:x}, owner = {}, reason = {}",
         kind,
         action,
         reinterpret_cast<uintptr_t>(swapchain),
         slot,
         reinterpret_cast<uintptr_t>(target),
         describe_address(target),
-        reason != nullptr ? reason : "none",
-        context.factory_sequence,
-        context.hook_generation,
-        context.present_call,
-        GetCurrentThreadId(),
-        result.has_value() ? fmt::format("0x{:08x}", static_cast<uint32_t>(*result)) : "pending");
+        reason != nullptr ? reason : "none");
 }
 
 std::string describe_address(void* address) {
@@ -565,11 +557,7 @@ bool D3D12Hook::apply_xefg_binding_request(
 
         sync_xefg_binding_aliases();
         if (!reuse_existing_native_instance_hook) {
-            compatibility::d3d12::diagnostics::log_event("lifecycle", "instance_attach", "begin",
-                "source=xefg_internal swapchain=0x{:x} queue=0x{:x} binding_generation={}",
-                reinterpret_cast<uintptr_t>(swapchain), reinterpret_cast<uintptr_t>(command_queue), commit.generation);
             m_swapchain_hook = std::move(prepared.hook);
-            compatibility::d3d12::diagnostics::note_instance_attached(swapchain);
         } else {
             spdlog::info(
                 "[XeFG][Bind] physical hook decision = native_instance_hook_promoted, swapchain = 0x{:x}",
@@ -645,11 +633,7 @@ bool D3D12Hook::apply_xefg_binding_request(
         return false;
     }
     sync_xefg_binding_aliases();
-    compatibility::d3d12::diagnostics::log_event("lifecycle", "instance_attach", "begin",
-        "source=xefg_internal swapchain=0x{:x} queue=0x{:x} binding_generation={}",
-        reinterpret_cast<uintptr_t>(swapchain), reinterpret_cast<uintptr_t>(command_queue), commit.generation);
     m_swapchain_hook = std::move(prepared.hook);
-    compatibility::d3d12::diagnostics::note_instance_attached(swapchain);
     m_swapchain_source = SwapchainSource::XeFGInternal;
     m_is_phase_1 = false;
     m_hooked = true;
@@ -698,9 +682,6 @@ bool D3D12Hook::bind_external_swapchain(IDXGISwapChain3* swapchain, ID3D12Comman
     m_xefg_session.set_render_boundary_logged(false);
     m_is_phase_1 = false;
 
-    compatibility::d3d12::diagnostics::log_event("lifecycle", "instance_attach", "begin",
-        "source=native swapchain=0x{:x} queue=0x{:x} device=0x{:x}",
-        reinterpret_cast<uintptr_t>(swapchain), reinterpret_cast<uintptr_t>(command_queue), reinterpret_cast<uintptr_t>(m_device));
     m_swapchain_hook = std::make_unique<VtableHook>(Address{swapchain});
     m_swapchain_hook->hook_method(8, Address{reinterpret_cast<void*>(&D3D12Hook::present)});
     m_swapchain_hook->hook_method(22, Address{reinterpret_cast<void*>(&D3D12Hook::present1)});
@@ -708,7 +689,6 @@ bool D3D12Hook::bind_external_swapchain(IDXGISwapChain3* swapchain, ID3D12Comman
     m_swapchain_hook->hook_method(14, Address{reinterpret_cast<void*>(&D3D12Hook::resize_target)});
 
     m_hooked = true;
-    compatibility::d3d12::diagnostics::note_instance_attached(swapchain);
     clear_xefg_resize_transition_hold("external_bind");
 
     if (XeFGCompatibility::is_debug_log_enabled()) spdlog::info("[D3D12][ExternalBind] source = {}, swapchain = 0x{:x}, queue = 0x{:x}, device = 0x{:x}, Present[8].original = 0x{:x}, Present1[22].original = 0x{:x}, ResizeBuffers1[39].original = 0x{:x}",
@@ -837,7 +817,6 @@ HRESULT WINAPI D3D12Hook::create_swapchain(IDXGIFactory4* factory, IUnknown* dev
         g_d3d12_factory_transition, has_existing_ref_hook, active_xefg);
     const bool split_factory_transition = transition.split;
     if (split_factory_transition) {
-        compatibility::d3d12::diagnostics::note_factory_transition(transition.sequence);
         spdlog::info("[D3D12][FactoryTransition] sequence = {}, stage = begin, split_reason = {}, existing_ref_hook = {}, active_xefg = {}, in_flight = {}, thread_id = {}",
             transition.sequence,
             compatibility::d3d12::factory_transition_split_reason_name(transition.reason),
@@ -1484,12 +1463,6 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
     }
 
     std::scoped_lock _{g_framework->get_hook_monitor_mutex()};
-    compatibility::d3d12::diagnostics::PresentCall present_trace{swap_chain};
-    compatibility::d3d12::diagnostics::Boundary present_boundary{"hook", "Present"};
-    const auto return_with_trace = [&](HRESULT result, const char* path) {
-        present_boundary.set_outcome("path={} HRESULT=0x{:08x}", path, static_cast<uint32_t>(result));
-        return result;
-    };
 
     using PresentFn = decltype(D3D12Hook::present)*;
     const auto forward_late = [&](const char* reason = nullptr) -> HRESULT {
@@ -1497,21 +1470,17 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
         if (target != nullptr) {
             log_late_callback("Present", swap_chain, 8,
                 reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(target)),
-                "forward_enter", reason);
-            const auto result = target(swap_chain, sync_interval, flags, r9);
-            log_late_callback("Present", swap_chain, 8,
-                reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(target)),
-                "forward_return", reason, result);
-            return result;
+                "forward_restored_vtable", reason);
+            return target(swap_chain, sync_interval, flags, r9);
         }
 
-        log_late_callback("Present", swap_chain, 8, nullptr, "blocked", reason != nullptr ? reason : "no_safe_target", E_FAIL);
+        log_late_callback("Present", swap_chain, 8, nullptr, "blocked", reason != nullptr ? reason : "no_safe_target");
         return E_FAIL;
     };
 
     auto d3d12 = g_d3d12_hook;
     if (d3d12 == nullptr || swap_chain == nullptr) {
-        return return_with_trace(forward_late(), "late_forward");
+        return forward_late();
     }
 
     const bool different_xefg_instance = !d3d12->m_is_phase_1
@@ -1522,17 +1491,16 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
     if ((d3d12->m_is_phase_1 && d3d12->m_present_hook == nullptr)
         || (!d3d12->m_is_phase_1 && d3d12->m_swapchain_hook == nullptr)
         || different_xefg_instance) {
-        return return_with_trace(forward_late(different_xefg_instance ? "different_xefg_instance" : nullptr), "late_forward");
+        return forward_late(different_xefg_instance ? "different_xefg_instance" : nullptr);
     }
 
     // XeFG Present and Present1 share the direct-binding lifecycle. Keep the
     // established native phase-1/instance path below unchanged.
     if (d3d12 != nullptr && !d3d12->m_is_phase_1 && d3d12->m_swapchain_source == SwapchainSource::XeFGInternal && d3d12->m_swapchain_hook != nullptr) {
         const auto present_fn = d3d12->m_swapchain_hook->get_method<PresentFn>(8);
-        const auto result = present_common(swap_chain, "Present", reinterpret_cast<void*>(present_fn), [swap_chain, sync_interval, flags, r9, present_fn]() {
+        return present_common(swap_chain, "Present", reinterpret_cast<void*>(present_fn), [swap_chain, sync_interval, flags, r9, present_fn]() {
             return present_fn(swap_chain, sync_interval, flags, r9);
         }, false);
-        return return_with_trace(result, "present_common");
     }
 
     decltype(D3D12Hook::present)* present_fn{nullptr};
@@ -1584,23 +1552,11 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
 
     if (d3d12->m_is_phase_1 && WindowFilter::get().is_filtered(swapchain_wnd)) {
         //present_fn = d3d12->m_present_hook->get_original<decltype(D3D12Hook::present)*>();
-        compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_present", "skipped", "reason=filtered_swapchain");
-        compatibility::d3d12::diagnostics::Boundary original_boundary{"present", "filtered_original_present"};
-        original_boundary.set_outcome("call_in_progress");
-        const auto result = present_fn(swap_chain, sync_interval, flags, r9);
-        original_boundary.set_outcome("HRESULT=0x{:08x}", static_cast<uint32_t>(result));
-        compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_post_present", "skipped", "reason=filtered_swapchain");
-        return return_with_trace(result, "filtered_original");
+        return present_fn(swap_chain, sync_interval, flags, r9);
     }
 
     if (!d3d12->m_is_phase_1 && swap_chain != d3d12->m_swapchain_hook->get_instance()) {
-        compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_present", "skipped", "reason=untracked_swapchain");
-        compatibility::d3d12::diagnostics::Boundary original_boundary{"present", "untracked_original_present"};
-        original_boundary.set_outcome("call_in_progress");
-        const auto result = present_fn(swap_chain, sync_interval, flags, r9);
-        original_boundary.set_outcome("HRESULT=0x{:08x}", static_cast<uint32_t>(result));
-        compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_post_present", "skipped", "reason=untracked_swapchain");
-        return return_with_trace(result, "untracked_original");
+        return present_fn(swap_chain, sync_interval, flags, r9);
     }
 
     if (d3d12->m_is_phase_1) {
@@ -1615,15 +1571,12 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
         // this seems safer for whatever reason
         // if we globally hook the vtable pointers, it causes all sorts of weird conflicts with other hooks
         // dont hook present though via this hook so other hooks dont get confused
-        compatibility::d3d12::diagnostics::log_event("lifecycle", "instance_attach", "begin",
-            "source=native swapchain=0x{:x} phase=phase1", reinterpret_cast<uintptr_t>(swap_chain));
         d3d12->m_swapchain_hook = std::make_unique<VtableHook>(swap_chain);
         //d3d12->m_swapchain_hook->hook_method(2, (uintptr_t)&D3D12Hook::release);
         d3d12->m_swapchain_hook->hook_method(8, (uintptr_t)&D3D12Hook::present);
         d3d12->m_swapchain_hook->hook_method(22, (uintptr_t)&D3D12Hook::present1);
         d3d12->m_swapchain_hook->hook_method(13, (uintptr_t)&D3D12Hook::resize_buffers);
         d3d12->m_swapchain_hook->hook_method(14, (uintptr_t)&D3D12Hook::resize_target);
-        compatibility::d3d12::diagnostics::note_instance_attached(swap_chain);
 
         void* instance_vtable = nullptr;
         if (const auto snapshot = snapshot_swapchain(swap_chain)) {
@@ -1651,15 +1604,9 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
     d3d12->m_inside_present = true;
     d3d12->m_swap_chain = swap_chain;
 
-    compatibility::d3d12::diagnostics::log_bounded_event("present", "selected_original_target", "selected",
-        "kind=Present original=0x{:x} actual_swapchain=0x{:x} tracked_swapchain=0x{:x}",
-        reinterpret_cast<uintptr_t>(present_fn), reinterpret_cast<uintptr_t>(swap_chain),
-        reinterpret_cast<uintptr_t>(d3d12->m_swapchain_hook != nullptr ? d3d12->m_swapchain_hook->get_instance().ptr() : nullptr));
-
-    HRESULT device_acquire_result{};
     {
         Microsoft::WRL::ComPtr<ID3D12Device4> temp_device{};
-        device_acquire_result = swap_chain->GetDevice(IID_PPV_ARGS(&temp_device));
+        swap_chain->GetDevice(IID_PPV_ARGS(&temp_device));
         d3d12->m_device = temp_device.Get();
     }
 
@@ -1671,13 +1618,6 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
             d3d12->m_command_queue = *(ID3D12CommandQueue**)((uintptr_t)swap_chain + d3d12->s_command_queue_offset);
         }
     }
-
-    compatibility::d3d12::diagnostics::log_bounded_event("present", "context", "acquired",
-        "kind=Present original=0x{:x} actual_swapchain=0x{:x} tracked_swapchain=0x{:x} device=0x{:x} queue=0x{:x} get_device_result=0x{:08x}",
-        reinterpret_cast<uintptr_t>(present_fn), reinterpret_cast<uintptr_t>(swap_chain),
-        reinterpret_cast<uintptr_t>(d3d12->m_swapchain_hook != nullptr ? d3d12->m_swapchain_hook->get_instance().ptr() : nullptr),
-        reinterpret_cast<uintptr_t>(d3d12->m_device), reinterpret_cast<uintptr_t>(d3d12->m_command_queue),
-        static_cast<uint32_t>(device_acquire_result));
 
     if (d3d12->m_swapchain_0 == nullptr) {
         d3d12->m_swapchain_0 = swap_chain;
@@ -1703,35 +1643,22 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
             spdlog::info("Attempting to call real present function");
 
             ++g_present_depth;
-            compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_present", "skipped", "reason=nested_present");
-            compatibility::d3d12::diagnostics::Boundary original_boundary{"present", "nested_original_present"};
-            original_boundary.set_outcome("call_in_progress");
             const auto result = present_fn(swap_chain, sync_interval, flags, r9);
-            original_boundary.set_outcome("HRESULT=0x{:08x}", static_cast<uint32_t>(result));
             --g_present_depth;
 
             if (result != S_OK) {
                 spdlog::error("Present failed: {:x}", result);
             }
 
-            compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_post_present", "skipped", "reason=nested_present");
-            return return_with_trace(result, "nested_original");
+            return result;
         }
 
         spdlog::info("Just returning S_OK");
-        compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_present", "skipped", "reason=recursion_guard");
-        compatibility::d3d12::diagnostics::log_bounded_event("present", "original_present", "skipped", "reason=recursion_guard");
-        compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_post_present", "skipped", "reason=recursion_guard");
-        return return_with_trace(S_OK, "recursion_guard");
+        return S_OK;
     }
 
     if (d3d12->m_on_present) {
-        compatibility::d3d12::diagnostics::Boundary callback_boundary{"present", "m_on_present"};
-        callback_boundary.set_outcome("callback_in_progress");
         d3d12->m_on_present(*d3d12);
-        callback_boundary.set_outcome("callback_returned");
-    } else {
-        compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_present", "skipped", "reason=no_callback");
     }
 
     ++g_present_depth;
@@ -1739,34 +1666,22 @@ HRESULT WINAPI D3D12Hook::present(IDXGISwapChain3* swap_chain, uint64_t sync_int
     auto result = S_OK;
     
     if (!d3d12->m_ignore_next_present) {
-        compatibility::d3d12::diagnostics::Boundary original_boundary{"present", "original_present", false,
-            "target=0x{:x}", reinterpret_cast<uintptr_t>(present_fn)};
-        original_boundary.set_outcome("call_in_progress");
         result = present_fn(swap_chain, sync_interval, flags, r9);
-        original_boundary.set_outcome("HRESULT=0x{:08x}", static_cast<uint32_t>(result));
 
         if (result != S_OK) {
             spdlog::error("Present failed: {:x}", result);
         }
     } else {
         d3d12->m_ignore_next_present = false;
-        compatibility::d3d12::diagnostics::log_bounded_event("present", "original_present", "skipped", "reason=ignore_next_present");
     }
 
     --g_present_depth;
 
     if (d3d12->m_on_post_present) {
-        compatibility::d3d12::diagnostics::Boundary post_boundary{"present", "m_on_post_present"};
-        post_boundary.set_outcome("callback_in_progress");
         d3d12->m_on_post_present(*d3d12);
-        post_boundary.set_outcome("callback_returned");
-    } else {
-        compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_post_present", "skipped", "reason=no_callback");
     }
 
     d3d12->m_inside_present = false;
-
-    present_boundary.set_outcome("path=renderer_and_original HRESULT=0x{:08x}", static_cast<uint32_t>(result));
     
     return result;
 }
@@ -1777,36 +1692,17 @@ HRESULT D3D12Hook::present_common(IDXGISwapChain3* swap_chain, const char* kind,
     }
 
     std::scoped_lock _{g_framework->get_hook_monitor_mutex()};
-    compatibility::d3d12::diagnostics::Boundary common_boundary{"present", "present_common", false,
-        "kind={} original=0x{:x} actual_swapchain=0x{:x}", kind,
-        reinterpret_cast<uintptr_t>(original_present), reinterpret_cast<uintptr_t>(swap_chain)};
     auto d3d12 = g_d3d12_hook;
     if (d3d12 == nullptr || swap_chain == nullptr || !original_call) {
-        compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_present", "skipped", "reason=invalid_input");
-        compatibility::d3d12::diagnostics::log_bounded_event("present", "original_present", "skipped", "reason=invalid_input");
-        compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_post_present", "skipped", "reason=invalid_input");
-        common_boundary.set_outcome("HRESULT=0x{:08x} reason=invalid_input", static_cast<uint32_t>(E_FAIL));
         return E_FAIL;
     }
 
     if (allow_phase_transition && d3d12->m_is_phase_1) {
-        compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_present", "skipped", "reason=phase_transition_policy");
-        compatibility::d3d12::diagnostics::log_bounded_event("present", "original_present", "skipped", "reason=phase_transition_policy");
-        compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_post_present", "skipped", "reason=phase_transition_policy");
-        common_boundary.set_outcome("HRESULT=0x{:08x} reason=phase_transition_policy", static_cast<uint32_t>(E_FAIL));
         return E_FAIL;
     }
 
     if (!d3d12->m_is_phase_1 && (d3d12->m_swapchain_hook == nullptr || swap_chain != d3d12->m_swapchain_hook->get_instance())) {
-        compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_present", "skipped", "reason=untracked_swapchain");
-        compatibility::d3d12::diagnostics::Boundary original_boundary{"present", "untracked_original_present", false,
-            "kind={} target=0x{:x}", kind, reinterpret_cast<uintptr_t>(original_present)};
-        original_boundary.set_outcome("call_in_progress");
-        const auto result = original_call();
-        original_boundary.set_outcome("HRESULT=0x{:08x}", static_cast<uint32_t>(result));
-        compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_post_present", "skipped", "reason=untracked_swapchain");
-        common_boundary.set_outcome("untracked_original_HRESULT=0x{:08x}", static_cast<uint32_t>(result));
-        return result;
+        return original_call();
     }
 
     HWND swapchain_wnd{nullptr};
@@ -1847,8 +1743,7 @@ HRESULT D3D12Hook::present_common(IDXGISwapChain3* swap_chain, const char* kind,
     d3d12->m_inside_present = true;
     d3d12->m_swap_chain = swap_chain;
     Microsoft::WRL::ComPtr<ID3D12Device4> temp_device{};
-    const auto device_result = swap_chain->GetDevice(IID_PPV_ARGS(&temp_device));
-    if (SUCCEEDED(device_result)) {
+    if (SUCCEEDED(swap_chain->GetDevice(IID_PPV_ARGS(&temp_device)))) {
         d3d12->m_device = temp_device.Get();
     }
 
@@ -1861,31 +1756,14 @@ HRESULT D3D12Hook::present_common(IDXGISwapChain3* swap_chain, const char* kind,
         }
     }
 
-    compatibility::d3d12::diagnostics::log_bounded_event("present", "context", "acquired",
-        "kind={} original=0x{:x} actual_swapchain=0x{:x} tracked_swapchain=0x{:x} device=0x{:x} queue=0x{:x} get_device_result=0x{:08x}",
-        kind,
-        reinterpret_cast<uintptr_t>(original_present),
-        reinterpret_cast<uintptr_t>(swap_chain),
-        reinterpret_cast<uintptr_t>(d3d12->m_swapchain_hook != nullptr ? d3d12->m_swapchain_hook->get_instance().ptr() : nullptr),
-        reinterpret_cast<uintptr_t>(d3d12->m_device),
-        reinterpret_cast<uintptr_t>(d3d12->m_command_queue),
-        static_cast<uint32_t>(device_result));
-
     if (g_present_depth > 0) {
         ++g_present_depth;
-        compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_present", "skipped", "reason=nested_present");
-        compatibility::d3d12::diagnostics::Boundary original_boundary{"present", "nested_original_present", false,
-            "kind={} target=0x{:x}", kind, reinterpret_cast<uintptr_t>(original_present)};
-        original_boundary.set_outcome("call_in_progress");
         const auto result = original_call();
-        original_boundary.set_outcome("HRESULT=0x{:08x}", static_cast<uint32_t>(result));
         --g_present_depth;
         if (g_framework != nullptr && d3d12->is_xefg_source()) {
             g_framework->note_present_activity();
         }
-        compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_post_present", "skipped", "reason=nested_present");
         d3d12->m_inside_present = false;
-        common_boundary.set_outcome("nested_original_HRESULT=0x{:08x}", static_cast<uint32_t>(result));
         return result;
     }
 
@@ -1918,11 +1796,7 @@ HRESULT D3D12Hook::present_common(IDXGISwapChain3* swap_chain, const char* kind,
         if (post_resize.capture_renderer_snapshots && g_framework != nullptr) {
             g_framework->log_d3d12_resize_snapshot("present_pre_render_callback", xefg_present.resize_event_id);
         }
-        compatibility::d3d12::diagnostics::Boundary callback_boundary{"present", "m_on_present", false,
-            "kind={} renderer_callback_skipped=false", kind};
-        callback_boundary.set_outcome("callback_in_progress");
         d3d12->m_on_present(*d3d12);
-        callback_boundary.set_outcome("callback_returned");
 
         if (post_resize.capture_renderer_snapshots && g_framework != nullptr) {
             g_framework->log_d3d12_resize_snapshot("present_post_render_callback", xefg_present.resize_event_id);
@@ -1932,26 +1806,17 @@ HRESULT D3D12Hook::present_common(IDXGISwapChain3* swap_chain, const char* kind,
             if (XeFGCompatibility::is_debug_log_enabled()) spdlog::info("[XeFG][P2.1Probe] render_callback = returned, present_call = {}", present_call);
             d3d12->m_xefg_session.mark_render_boundary_logged(xefg_present);
         }
-    } else {
-        compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_present", "skipped",
-            "kind={} reason={}", kind, xefg_present.suppress_render_callbacks ? "xefg_policy" : "no_callback");
     }
 
     ++g_present_depth;
     HRESULT result = S_OK;
     if (!d3d12->m_ignore_next_present) {
-        compatibility::d3d12::diagnostics::Boundary original_boundary{"present", "original_present", false,
-            "kind={} target=0x{:x}", kind, reinterpret_cast<uintptr_t>(original_present)};
-        original_boundary.set_outcome("call_in_progress");
         result = original_call();
-        original_boundary.set_outcome("HRESULT=0x{:08x}", static_cast<uint32_t>(result));
         if (result != S_OK) {
             spdlog::error("{} failed: {:x}", kind, result);
         }
     } else {
         d3d12->m_ignore_next_present = false;
-        compatibility::d3d12::diagnostics::log_bounded_event("present", "original_present", "skipped",
-            "kind={} reason=ignore_next_present", kind);
     }
     --g_present_depth;
 
@@ -1965,21 +1830,11 @@ HRESULT D3D12Hook::present_common(IDXGISwapChain3* swap_chain, const char* kind,
         // present_common already holds hook_monitor_mutex. Keep the monitor
         // alive without running renderer, GPU commit, or mod callbacks.
         g_framework->note_present_activity();
-        compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_post_present", "skipped",
-            "kind={} reason=xefg_policy", kind);
     } else if (d3d12->m_on_post_present) {
-        compatibility::d3d12::diagnostics::Boundary post_boundary{"present", "m_on_post_present", false,
-            "kind={} renderer_callback_skipped=false", kind};
-        post_boundary.set_outcome("callback_in_progress");
         d3d12->m_on_post_present(*d3d12);
-        post_boundary.set_outcome("callback_returned");
-    } else {
-        compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_post_present", "skipped",
-            "kind={} reason={}", kind, xefg_present.suppress_render_callbacks ? "xefg_policy" : "no_callback");
     }
 
     d3d12->m_inside_present = false;
-    common_boundary.set_outcome("HRESULT=0x{:08x}", static_cast<uint32_t>(result));
     return result;
 }
 
@@ -2135,12 +1990,6 @@ HRESULT WINAPI D3D12Hook::present1(IDXGISwapChain1* swap_chain, UINT sync_interv
     // D3D12Hook under this mutex. Keep it while reading both the hook object and
     // its vtable hook, then let present_common re-enter it recursively.
     std::scoped_lock lifecycle_lock{g_framework->get_hook_monitor_mutex()};
-    compatibility::d3d12::diagnostics::PresentCall present_trace{swap_chain};
-    compatibility::d3d12::diagnostics::Boundary present1_boundary{"hook", "Present1"};
-    const auto return_with_trace = [&](HRESULT result, const char* path) {
-        present1_boundary.set_outcome("path={} HRESULT=0x{:08x}", path, static_cast<uint32_t>(result));
-        return result;
-    };
 
     using Present1Fn = decltype(D3D12Hook::present1)*;
     const auto forward_late = [&](const char* reason = nullptr) -> HRESULT {
@@ -2148,58 +1997,34 @@ HRESULT WINAPI D3D12Hook::present1(IDXGISwapChain1* swap_chain, UINT sync_interv
         if (target != nullptr) {
             log_late_callback("Present1", swap_chain, 22,
                 reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(target)),
-                "forward_enter", reason);
-            const auto result = target(swap_chain, sync_interval, flags, parameters);
-            log_late_callback("Present1", swap_chain, 22,
-                reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(target)),
-                "forward_return", reason, result);
-            return result;
+                "forward_restored_vtable", reason);
+            return target(swap_chain, sync_interval, flags, parameters);
         }
 
-        log_late_callback("Present1", swap_chain, 22, nullptr, "blocked", reason != nullptr ? reason : "no_safe_target", E_FAIL);
+        log_late_callback("Present1", swap_chain, 22, nullptr, "blocked", reason != nullptr ? reason : "no_safe_target");
         return E_FAIL;
     };
 
     auto d3d12 = g_d3d12_hook;
     if (d3d12 == nullptr || d3d12->m_swapchain_hook == nullptr || swap_chain == nullptr) {
-        return return_with_trace(forward_late(), "late_forward");
+        return forward_late();
     }
 
     if (d3d12->m_swapchain_source == SwapchainSource::XeFGInternal
         && reinterpret_cast<void*>(swap_chain) != d3d12->m_swapchain_hook->get_instance().ptr()) {
-        return return_with_trace(forward_late("different_xefg_instance"), "late_forward");
+        return forward_late("different_xefg_instance");
     }
 
     Microsoft::WRL::ComPtr<IDXGISwapChain3> swap_chain3;
-    HRESULT query_result{};
-    {
-        compatibility::d3d12::diagnostics::Boundary query_boundary{"present", "Present1_QueryInterface"};
-        query_boundary.set_outcome("call_in_progress");
-        query_result = swap_chain->QueryInterface(IID_PPV_ARGS(&swap_chain3));
-        query_boundary.set_outcome("HRESULT=0x{:08x}", static_cast<uint32_t>(query_result));
-    }
-    if (FAILED(query_result)) {
+    if (FAILED(swap_chain->QueryInterface(IID_PPV_ARGS(&swap_chain3)))) {
         const auto original = d3d12->m_swapchain_hook->get_method<Present1Fn>(22);
-        compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_present", "skipped", "reason=present1_query_interface_failed");
-        compatibility::d3d12::diagnostics::Boundary original_boundary{"present", "Present1_original_after_QI_failure", false,
-            "target=0x{:x}", reinterpret_cast<uintptr_t>(original)};
-        original_boundary.set_outcome("call_in_progress");
-        const auto result = original(swap_chain, sync_interval, flags, parameters);
-        original_boundary.set_outcome("HRESULT=0x{:08x}", static_cast<uint32_t>(result));
-        compatibility::d3d12::diagnostics::log_bounded_event("present", "m_on_post_present", "skipped", "reason=present1_query_interface_failed");
-        return return_with_trace(result, "query_interface_failed_original");
+        return original(swap_chain, sync_interval, flags, parameters);
     }
 
     const auto original = d3d12->m_swapchain_hook->get_method<Present1Fn>(22);
-    compatibility::d3d12::diagnostics::log_bounded_event("present", "selected_original_target", "selected",
-        "kind=Present1 original=0x{:x} actual_swapchain=0x{:x} tracked_swapchain=0x{:x} device=0x{:x} queue=0x{:x}",
-        reinterpret_cast<uintptr_t>(original), reinterpret_cast<uintptr_t>(swap_chain),
-        reinterpret_cast<uintptr_t>(d3d12->m_swapchain_hook->get_instance().ptr()),
-        reinterpret_cast<uintptr_t>(d3d12->get_device()), reinterpret_cast<uintptr_t>(d3d12->get_command_queue()));
-    const auto result = present_common(swap_chain3.Get(), "Present1", reinterpret_cast<void*>(original), [swap_chain, sync_interval, flags, parameters, original]() {
+    return present_common(swap_chain3.Get(), "Present1", reinterpret_cast<void*>(original), [swap_chain, sync_interval, flags, parameters, original]() {
         return original(swap_chain, sync_interval, flags, parameters);
     }, false);
-    return return_with_trace(result, "present_common");
 }
 
 thread_local int32_t g_resize_buffers_depth = 0;

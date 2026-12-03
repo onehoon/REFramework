@@ -1,5 +1,4 @@
 #include "Mods.hpp"
-#include "compatibility/d3d12/D3D12PresentDiagnostics.hpp"
 #include "REFramework.hpp"
 #include <utility/Scan.hpp>
 #include <utility/Module.hpp>
@@ -914,8 +913,6 @@ void Hooks::global_application_entry_hook_internal(void* entry, const char* name
     //spdlog::info("{}", name);
 
     auto original = m_application_entry_hooks[name];
-    const bool trace_begin_rendering_after_reinit = hash == "BeginRendering"_fnv
-        && compatibility::d3d12::diagnostics::game_side_frame_after_reinit_pending();
 
     if (!g_framework->is_game_data_initialized()) {
         return original(entry);
@@ -966,15 +963,7 @@ void Hooks::global_application_entry_hook_internal(void* entry, const char* name
 
         now = std::chrono::high_resolution_clock::now();
         
-        if (trace_begin_rendering_after_reinit) {
-            compatibility::d3d12::diagnostics::log_event("game_render", "BeginRendering", "enter",
-                "entry=0x{:x} name={} hash=0x{:x}", reinterpret_cast<uintptr_t>(entry), name, hash);
-        }
         original(entry);
-        if (trace_begin_rendering_after_reinit) {
-            compatibility::d3d12::diagnostics::log_event("game_render", "BeginRendering", "return",
-                "entry=0x{:x} name={} hash=0x{:x}", reinterpret_cast<uintptr_t>(entry), name, hash);
-        }
 
         profiler_entry.callback_time = std::chrono::high_resolution_clock::now() - now;
 
@@ -999,15 +988,7 @@ void Hooks::global_application_entry_hook_internal(void* entry, const char* name
             mod->on_pre_application_entry(entry, name, hash);
         }
         
-        if (trace_begin_rendering_after_reinit) {
-            compatibility::d3d12::diagnostics::log_event("game_render", "BeginRendering", "enter",
-                "entry=0x{:x} name={} hash=0x{:x}", reinterpret_cast<uintptr_t>(entry), name, hash);
-        }
         original(entry);
-        if (trace_begin_rendering_after_reinit) {
-            compatibility::d3d12::diagnostics::log_event("game_render", "BeginRendering", "return",
-                "entry=0x{:x} name={} hash=0x{:x}", reinterpret_cast<uintptr_t>(entry), name, hash);
-        }
 
         for (auto& mod : mods) {
             mod->on_application_entry(entry, name, hash);

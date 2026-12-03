@@ -1,7 +1,5 @@
 #include <spdlog/spdlog.h>
 
-#include "compatibility/d3d12/D3D12PresentDiagnostics.hpp"
-
 #include <sdk/GameIdentity.hpp>
 #include "mods/BackBufferRenderer.hpp"
 #include "mods/APIProxy.hpp"
@@ -91,12 +89,9 @@ Mods::Mods() {
 
 std::optional<std::string> Mods::on_initialize() const {
     for (auto& mod : m_mods) {
-        const auto mod_name = mod->get_name().data();
-        compatibility::d3d12::diagnostics::log_event("game_data", "mod_on_initialize", "enter", "mod={}", mod_name);
+        spdlog::info("{:s}::on_initialize()", mod->get_name().data());
 
-        auto e = mod->on_initialize();
-        compatibility::d3d12::diagnostics::log_event("game_data", "mod_on_initialize", "return", "mod={} failed={}", mod_name, e.has_value());
-        if (e != std::nullopt) {
+        if (auto e = mod->on_initialize(); e != std::nullopt) {
             spdlog::info("{:s}::on_initialize() has failed: {:s}", mod->get_name().data(), *e);
             return e;
         }
@@ -125,12 +120,9 @@ std::optional<std::string> Mods::on_initialize_d3d_thread() const {
     }
 
     for (auto& mod : m_mods) {
-        const auto mod_name = mod->get_name().data();
-        compatibility::d3d12::diagnostics::log_event("game_data", "mod_on_initialize_d3d_thread", "enter", "mod={}", mod_name);
+        spdlog::info("{:s}::on_initialize_d3d_thread()", mod->get_name().data());
 
-        auto e = mod->on_initialize_d3d_thread();
-        compatibility::d3d12::diagnostics::log_event("game_data", "mod_on_initialize_d3d_thread", "return", "mod={} failed={}", mod_name, e.has_value());
-        if (e != std::nullopt) {
+        if (auto e = mod->on_initialize_d3d_thread(); e != std::nullopt) {
             spdlog::info("{:s}::on_initialize_d3d_thread() has failed: {:s}", mod->get_name().data(), *e);
             return e;
         }
