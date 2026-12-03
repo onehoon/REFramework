@@ -1,5 +1,6 @@
 #include <thread>
 #include <future>
+#include <atomic>
 #include <unordered_set>
 #include <stacktrace>
 #include <algorithm>
@@ -22,6 +23,7 @@
 #include "WindowFilter.hpp"
 
 #include "D3D12Hook.hpp"
+#include "compatibility/d3d12/D3D12FactoryTransition.hpp"
 #include "compatibility/xefg/XeFGCompatibility.hpp"
 #include "compatibility/xefg/XeFGCandidateHandoff.hpp"
 #include "compatibility/xefg/XeFGDiscovery.hpp"
@@ -31,13 +33,7 @@ thread_local bool g_inside_d3d12_hook = false;
 
 namespace {
 
-struct XeFGFactoryTransitionState {
-    uint32_t in_flight{};
-    bool rehook_required{};
-    uint64_t sequence{};
-};
-
-XeFGFactoryTransitionState g_xefg_factory_transition{};
+compatibility::d3d12::FactoryTransitionState g_d3d12_factory_transition{};
 
 void log_xefg_rebind(std::string_view stage, const char* reason, uint64_t generation, IDXGISwapChain3* old_swapchain, IDXGISwapChain3* new_swapchain, ID3D12CommandQueue* old_queue, ID3D12CommandQueue* new_queue, bool old_observe_only, bool new_observe_only) {
     if (stage == "failed") {
@@ -127,11 +123,21 @@ Fn resolve_late_swapchain_target(IUnknown* swapchain, size_t slot, Fn self) noex
 std::string describe_address(void* address);
 
 void log_late_callback(std::string_view kind, IUnknown* swapchain, size_t slot, void* target, const char* action, const char* reason = nullptr) {
-    if (!XeFGCompatibility::is_debug_log_enabled()) {
+    if (!XeFGCompatibility::is_debug_log_enabled() && g_d3d12_factory_transition.in_flight == 0) {
         return;
     }
 
-    spdlog::info("[XeFG][LateCallback] kind = {}, action = {}, swapchain = 0x{:x}, slot = {}, target = 0x{:x}, owner = {}, reason = {}",
+    constexpr uint32_t max_late_callback_logs = 32;
+    static std::atomic<uint32_t> logged_late_callbacks{0};
+    const auto log_index = logged_late_callbacks.fetch_add(1, std::memory_order_relaxed);
+    if (log_index >= max_late_callback_logs) {
+        if (log_index == max_late_callback_logs) {
+            spdlog::warn("[D3D12][LateCallback] further records suppressed after {} entries", max_late_callback_logs);
+        }
+        return;
+    }
+
+    spdlog::info("[D3D12][LateCallback] kind = {}, action = {}, swapchain = 0x{:x}, slot = {}, target = 0x{:x}, owner = {}, reason = {}",
         kind,
         action,
         reinterpret_cast<uintptr_t>(swapchain),
@@ -804,26 +810,25 @@ HRESULT WINAPI D3D12Hook::create_swapchain(IDXGIFactory4* factory, IUnknown* dev
 
     auto* current_hook = g_d3d12_hook;
     const bool hook_was_nullptr = current_hook == nullptr;
+    const bool has_existing_ref_hook = current_hook != nullptr && g_framework->get_d3d12_hook() != nullptr;
     const bool active_xefg = current_hook != nullptr
         && current_hook->get_xefg_lifecycle_snapshot().active;
-    const bool split_factory_transition = active_xefg
-        || g_xefg_factory_transition.in_flight != 0;
-    uint64_t transition_sequence{};
+    const auto transition = compatibility::d3d12::begin_factory_transition(
+        g_d3d12_factory_transition, has_existing_ref_hook, active_xefg);
+    const bool split_factory_transition = transition.split;
     if (split_factory_transition) {
-        transition_sequence = ++g_xefg_factory_transition.sequence;
-        ++g_xefg_factory_transition.in_flight;
-        if (XeFGCompatibility::is_debug_log_enabled()) {
-            spdlog::info("[D3D12][FactoryTransition] sequence = {}, stage = enter, split = true, in_flight = {}, active_xefg = {}, thread_id = {}",
-                transition_sequence,
-                g_xefg_factory_transition.in_flight,
-                active_xefg,
-                GetCurrentThreadId());
-        }
+        spdlog::info("[D3D12][FactoryTransition] sequence = {}, stage = begin, split_reason = {}, existing_ref_hook = {}, active_xefg = {}, in_flight = {}, thread_id = {}",
+            transition.sequence,
+            compatibility::d3d12::factory_transition_split_reason_name(transition.reason),
+            has_existing_ref_hook,
+            active_xefg,
+            transition.in_flight,
+            GetCurrentThreadId());
     }
 
-    if (current_hook != nullptr && g_framework->get_d3d12_hook() != nullptr) {
+    if (current_hook != nullptr && has_existing_ref_hook) {
         if (split_factory_transition) {
-            g_xefg_factory_transition.rehook_required = true;
+            g_d3d12_factory_transition.rehook_required = true;
         }
 
         spdlog::info("[D3D12][HookLifecycle] action = unhook, reason = swapchain_reset_recreate");
@@ -832,12 +837,12 @@ HRESULT WINAPI D3D12Hook::create_swapchain(IDXGIFactory4* factory, IUnknown* dev
     }
 
     if (split_factory_transition) {
-        if (XeFGCompatibility::is_debug_log_enabled()) {
-            spdlog::info("[D3D12][FactoryTransition] sequence = {}, stage = downstream_enter, monitor_released = true, in_flight = {}, thread_id = {}",
-                transition_sequence,
-                g_xefg_factory_transition.in_flight,
-                GetCurrentThreadId());
-        }
+        spdlog::info("[D3D12][FactoryTransition] sequence = {}, stage = downstream_enter, split_reason = {}, monitor_released = true, in_flight = {}, thread_id = {}",
+            transition.sequence,
+            compatibility::d3d12::factory_transition_split_reason_name(transition.reason),
+            g_d3d12_factory_transition.in_flight,
+            GetCurrentThreadId());
+        // This releases create_swapchain's recursive-mutex level; an outer caller may still own another level.
         lifecycle_lock.unlock();
     }
 
@@ -845,13 +850,12 @@ HRESULT WINAPI D3D12Hook::create_swapchain(IDXGIFactory4* factory, IUnknown* dev
 
     if (split_factory_transition) {
         lifecycle_lock.lock();
-        if (XeFGCompatibility::is_debug_log_enabled()) {
-            spdlog::info("[D3D12][FactoryTransition] sequence = {}, stage = downstream_return, result = 0x{:08x}, in_flight = {}, thread_id = {}",
-                transition_sequence,
-                static_cast<uint32_t>(result),
-                g_xefg_factory_transition.in_flight,
-                GetCurrentThreadId());
-        }
+        spdlog::info("[D3D12][FactoryTransition] sequence = {}, stage = downstream_return, split_reason = {}, result = 0x{:08x}, in_flight = {}, thread_id = {}",
+            transition.sequence,
+            compatibility::d3d12::factory_transition_split_reason_name(transition.reason),
+            static_cast<uint32_t>(result),
+            g_d3d12_factory_transition.in_flight,
+            GetCurrentThreadId());
     }
 
     if (XeFGCompatibility::is_debug_log_enabled() && SUCCEEDED(result) && swap_chain != nullptr && *swap_chain != nullptr) {
@@ -901,30 +905,36 @@ HRESULT WINAPI D3D12Hook::create_swapchain(IDXGIFactory4* factory, IUnknown* dev
     }
 
     if (split_factory_transition) {
-        if (g_xefg_factory_transition.in_flight == 0) {
-            spdlog::error("[D3D12][FactoryTransition] stage = invalid_exit, sequence = {}, reason = in_flight_underflow",
-                transition_sequence);
-            g_xefg_factory_transition.rehook_required = false;
-        } else {
-            --g_xefg_factory_transition.in_flight;
-
-            if (g_xefg_factory_transition.in_flight == 0
-                && g_xefg_factory_transition.rehook_required) {
-                g_xefg_factory_transition.rehook_required = false;
-
-                if (g_d3d12_hook == nullptr && g_framework->get_d3d12_hook() != nullptr) {
-                    if (XeFGCompatibility::is_debug_log_enabled()) {
-                        spdlog::info("[D3D12][FactoryTransition] sequence = {}, stage = rehook, reason = final_in_flight_exit, thread_id = {}",
-                            transition_sequence,
-                            GetCurrentThreadId());
-                    }
-                    g_framework->hook_d3d12();
-                } else if (XeFGCompatibility::is_debug_log_enabled()) {
-                    spdlog::info("[D3D12][FactoryTransition] sequence = {}, stage = rehook_skipped, reason = current_hook_already_present, thread_id = {}",
-                        transition_sequence,
-                        GetCurrentThreadId());
-                }
+        const auto completion = compatibility::d3d12::complete_factory_transition(g_d3d12_factory_transition);
+        if (!completion.valid) {
+            spdlog::error("[D3D12][FactoryTransition] sequence = {}, stage = invalid_exit, split_reason = {}, reason = in_flight_underflow, thread_id = {}",
+                transition.sequence,
+                compatibility::d3d12::factory_transition_split_reason_name(transition.reason),
+                GetCurrentThreadId());
+        } else if (completion.request_rehook) {
+            if (g_d3d12_hook == nullptr && g_framework->get_d3d12_hook() != nullptr) {
+                const bool hook_result = g_framework->hook_d3d12();
+                spdlog::info("[D3D12][FactoryTransition] sequence = {}, stage = rehook, split_reason = {}, result = {}, thread_id = {}",
+                    transition.sequence,
+                    compatibility::d3d12::factory_transition_split_reason_name(transition.reason),
+                    hook_result,
+                    GetCurrentThreadId());
+            } else {
+                const auto skip_reason = g_d3d12_hook != nullptr
+                    ? "current_hook_already_present"
+                    : "framework_hook_unavailable";
+                spdlog::info("[D3D12][FactoryTransition] sequence = {}, stage = rehook_skipped, split_reason = {}, reason = {}, thread_id = {}",
+                    transition.sequence,
+                    compatibility::d3d12::factory_transition_split_reason_name(transition.reason),
+                    skip_reason,
+                    GetCurrentThreadId());
             }
+        } else {
+            spdlog::info("[D3D12][FactoryTransition] sequence = {}, stage = exit, split_reason = {}, in_flight = {}, rehook_required = false, thread_id = {}",
+                transition.sequence,
+                compatibility::d3d12::factory_transition_split_reason_name(transition.reason),
+                completion.in_flight,
+                GetCurrentThreadId());
         }
     } else if (!hook_was_nullptr) {
         // Preserve the legacy non-XeFG path.
