@@ -805,6 +805,14 @@ HRESULT WINAPI D3D12Hook::create_swapchain(IDXGIFactory4* factory, IUnknown* dev
         std::this_thread::yield();
     }
 
+    // A swap chain for another window does not replace the game's: no reset, no rehook and no lifecycle lock.
+    const auto game_wnd = g_framework->get_window();
+
+    if (game_wnd != nullptr && hwnd != game_wnd) {
+        spdlog::info("create_swapchain: not the game's window ({:x}), passing it through", (uintptr_t)hwnd);
+        return create_swap_chain_fn(factory, device, hwnd, desc, p_fullscreen_desc, p_restrict_to_output, swap_chain);
+    }
+
     auto do_not_hook = g_framework->acquire_do_not_hook_d3d();
     std::unique_lock lifecycle_lock{g_framework->get_hook_monitor_mutex()};
 
